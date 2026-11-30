@@ -1,0 +1,31 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform ViewUBO
+{
+    ViewConstantsData uView;
+};
+
+layout(set = 0, binding = 1, std430) writeonly buffer VisBuffer64SSBO
+{
+    uint64_t data[];
+} uVisBuffer64;
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 resolution = ivec2(uView.viewRect.xy);
+    if (any(greaterThanEqual(pixel, resolution)))
+    {
+        return;
+    }
+
+    int pixelIndex = pixel.y * resolution.x + pixel.x;
+    // Reversed-Z background: depth = 0.0 (far), payload = 0 (empty)
+    uVisBuffer64.data[pixelIndex] = 0ul;
+}

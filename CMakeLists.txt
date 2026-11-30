@@ -110,6 +110,11 @@ set(APP_SOURCES
     src/rhi/BarrierHelper.cpp
     src/rhi/PipelineHelper.h
     src/rhi/PipelineHelper.cpp
+    src/nanite/NaniteTypes.h
+    src/nanite/NaniteAsset.h
+    src/nanite/NaniteAsset.cpp
+    src/nanite/NaniteRenderer.h
+    src/nanite/NaniteRenderer.cpp
     src/ui/ImGuiLayer.h
     src/ui/ImGuiLayer.cpp
 )

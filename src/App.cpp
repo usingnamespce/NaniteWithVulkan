@@ -1,16 +1,14 @@
 #include "App.h"
 
 #include "rhi/BarrierHelper.h"
-#include "rhi/PipelineHelper.h"
 
 #include "imgui_impl_glfw.h"
 
 #include <algorithm>
-#include <iostream>
 #include <stdexcept>
 
 App::App() {
-    m_camera.MovementSpeed = 200.0f;
+    m_camera.MovementSpeed = 400.0f;
     InitWindow();
     m_ctx.Init(m_window);
 
@@ -19,15 +17,22 @@ App::App() {
     m_swapChain.Init(m_ctx, static_cast<uint32_t>(fbWidth), static_cast<uint32_t>(fbHeight));
     m_imgui.Init(m_window, m_ctx, m_swapChain);
 
-    InitTestPipeline();
-    CreateOutputResources(m_swapChain.Extent().width, m_swapChain.Extent().height);
+    for (uint32_t i = 0; i < rhi::SwapChain::kMaxFramesInFlight; ++i) {
+        m_viewUbos[i].InitHostVisible(
+            m_ctx, sizeof(ViewConstants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "ViewConstantsUBO");
+    }
+
+    m_naniteRenderer.Init(m_ctx, m_viewUbos, m_swapChain.Extent().width, m_swapChain.Extent().height);
+    m_sceneControls.availableMips = m_naniteRenderer.AvailableMipLevels();
+    m_sceneControls.gridDim = 5;
+    m_sceneControls.selectedMipIndex = 0;
+
     SetUIMode(m_uiMode);
 }
 
 App::~App() {
     m_ctx.WaitIdle();
-    DestroyTestPipeline();
-    m_outputImage.Destroy();
+    m_naniteRenderer.Shutdown();
     for (auto& ubo : m_viewUbos) {
         ubo.Destroy();
     }
@@ -47,7 +52,7 @@ void App::InitWindow() {
         throw std::runtime_error("Failed to initialize GLFW.");
     }
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    m_window = glfwCreateWindow(kInitialWidth, kInitialHeight, "NaniteWithVulkan (Phase 0)", nullptr, nullptr);
+    m_window = glfwCreateWindow(kInitialWidth, kInitialHeight, "NaniteWithVulkan (Phase 1)", nullptr, nullptr);
     if (!m_window) {
         glfwTerminate();
         throw std::runtime_error("Failed to create GLFW window.");
@@ -59,87 +64,6 @@ void App::InitWindow() {
     glfwSetMouseButtonCallback(m_window, MouseButtonCallback);
     glfwSetScrollCallback(m_window, ScrollCallback);
     glfwSetKeyCallback(m_window, KeyCallback);
-}
-
-void App::InitTestPipeline() {
-    VkDevice device = m_ctx.Device();
-
-    for (uint32_t i = 0; i < rhi::SwapChain::kMaxFramesInFlight; ++i) {
-        m_viewUbos[i].InitHostVisible(
-            m_ctx, sizeof(ViewConstants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "ViewConstantsUBO");
-    }
-
-    m_testSetLayout = rhi::DescriptorLayoutBuilder()
-        .AddBinding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
-        .AddBinding(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_COMPUTE_BIT)
-        .Build(device);
-
-    VkDescriptorPoolSize poolSizes[] = {
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, rhi::SwapChain::kMaxFramesInFlight },
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, rhi::SwapChain::kMaxFramesInFlight }
-    };
-    VkDescriptorPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    poolInfo.maxSets = rhi::SwapChain::kMaxFramesInFlight;
-    poolInfo.poolSizeCount = 2;
-    poolInfo.pPoolSizes = poolSizes;
-    if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &m_descriptorPool) != VK_SUCCESS) {
-        throw std::runtime_error("Failed to create descriptor pool.");
-    }
-
-    std::array<VkDescriptorSetLayout, rhi::SwapChain::kMaxFramesInFlight> layouts;
-    layouts.fill(m_testSetLayout);
-    VkDescriptorSetAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-    allocInfo.descriptorPool = m_descriptorPool;
-    allocInfo.descriptorSetCount = rhi::SwapChain::kMaxFramesInFlight;
-    allocInfo.pSetLayouts = layouts.data();
-    if (vkAllocateDescriptorSets(device, &allocInfo, m_testSets.data()) != VK_SUCCESS) {
-        throw std::runtime_error("Failed to allocate test descriptor sets.");
-    }
-
-    m_testPipelineLayout = rhi::CreatePipelineLayout(device, { m_testSetLayout });
-    m_testPipeline = rhi::CreateComputePipeline(device, "shader/spv/clear_test.comp.spv", m_testPipelineLayout);
-}
-
-void App::CreateOutputResources(uint32_t width, uint32_t height) {
-    rhi::GpuImageDesc desc{};
-    desc.width = width;
-    desc.height = height;
-    desc.mipLevels = 1;
-    desc.format = VK_FORMAT_R8G8B8A8_UNORM;
-    desc.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    desc.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-    desc.debugName = "OutputStorageImage";
-    m_outputImage.Init2D(m_ctx, desc);
-    UpdateOutputDescriptors();
-}
-
-void App::UpdateOutputDescriptors() {
-    for (uint32_t i = 0; i < rhi::SwapChain::kMaxFramesInFlight; ++i) {
-        rhi::DescriptorWriter()
-            .WriteBuffer(0, m_viewUbos[i].Handle(), sizeof(ViewConstants), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
-            .WriteImage(1, m_outputImage.View(), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-            .UpdateSet(m_ctx.Device(), m_testSets[i]);
-    }
-}
-
-void App::DestroyTestPipeline() {
-    VkDevice device = m_ctx.Device();
-    if (m_testPipeline != VK_NULL_HANDLE) {
-        vkDestroyPipeline(device, m_testPipeline, nullptr);
-        m_testPipeline = VK_NULL_HANDLE;
-    }
-    if (m_testPipelineLayout != VK_NULL_HANDLE) {
-        vkDestroyPipelineLayout(device, m_testPipelineLayout, nullptr);
-        m_testPipelineLayout = VK_NULL_HANDLE;
-    }
-    if (m_descriptorPool != VK_NULL_HANDLE) {
-        vkDestroyDescriptorPool(device, m_descriptorPool, nullptr);
-        m_descriptorPool = VK_NULL_HANDLE;
-    }
-    if (m_testSetLayout != VK_NULL_HANDLE) {
-        vkDestroyDescriptorSetLayout(device, m_testSetLayout, nullptr);
-        m_testSetLayout = VK_NULL_HANDLE;
-    }
 }
 
 void App::Run(uint32_t maxFrames) {
@@ -163,6 +87,13 @@ void App::Run(uint32_t maxFrames) {
         lastTime = now;
 
         ProcessInput(deltaTime);
+
+        if (m_sceneControls.dirty && !m_sceneControls.availableMips.empty()) {
+            const uint32_t mip = m_sceneControls.availableMips[m_sceneControls.selectedMipIndex];
+            m_naniteRenderer.RebuildScene(m_sceneControls.gridDim, mip);
+            m_sceneControls.dirty = false;
+        }
+
         RenderFrame(deltaTime);
     }
 }
@@ -193,7 +124,7 @@ void App::HandleResize() {
         return;
     }
     m_swapChain.Recreate(static_cast<uint32_t>(width), static_cast<uint32_t>(height));
-    CreateOutputResources(m_swapChain.Extent().width, m_swapChain.Extent().height);
+    m_naniteRenderer.OnResize(m_swapChain.Extent().width, m_swapChain.Extent().height);
     m_viewState.ResetHistory();
     m_framebufferResized = false;
 }
@@ -216,15 +147,19 @@ void App::RenderFrame(float deltaTime) {
     m_viewState.Update(m_camera, extent.width, extent.height, m_frameIndex);
     m_viewUbos[frameSlot].Update(&m_viewState.RenderConstants(), sizeof(ViewConstants));
 
-    // Build ImGui draw list
     m_imgui.BeginFrame();
+    const auto& rStats = m_naniteRenderer.Stats();
     ui::FrameStats stats{};
     stats.fps = 1.0f / deltaTime;
     stats.frameTimeMs = deltaTime * 1000.0f;
     stats.width = extent.width;
     stats.height = extent.height;
     stats.uiMode = m_uiMode;
-    m_imgui.DrawDebugPanel(stats, m_camera, m_viewState);
+    stats.visibleInstances = rStats.instanceCount;
+    stats.visibleClustersHW = rStats.visibleClustersHW;
+    stats.visibleClustersSW = rStats.visibleClustersSW;
+    stats.maxTrianglesSubmitted = rStats.maxTrianglesSubmitted;
+    m_imgui.DrawDebugPanel(stats, m_camera, m_viewState, m_sceneControls);
 
     VkCommandBufferBeginInfo beginInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -233,27 +168,14 @@ void App::RenderFrame(float deltaTime) {
     {
         SCOPED_GPU_EVENT(m_ctx, cmd, "Frame");
 
-        // 1. Compute test pass (dynamic resolution via ViewConstants UBO)
-        {
-            SCOPED_GPU_EVENT(m_ctx, cmd, "ComputeTest");
-            rhi::CmdImageBarrier(
-                cmd, m_outputImage.Handle(),
-                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        // 1. Nanite pipeline (VisBufferClear -> HWRasterize -> VisBufferResolve)
+        m_naniteRenderer.RecordFrame(cmd, frameSlot, extent);
 
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_testPipeline);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_testPipelineLayout, 0, 1, &m_testSets[frameSlot], 0, nullptr);
-            const uint32_t groupX = (extent.width + 7u) / 8u;
-            const uint32_t groupY = (extent.height + 7u) / 8u;
-            vkCmdDispatch(cmd, groupX, groupY, 1);
-        }
-
-        // 2. Blit output image to swapchain
+        // 2. Blit Nanite output image to swapchain
         {
             SCOPED_GPU_EVENT(m_ctx, cmd, "BlitToSwapChain");
             rhi::CmdImageBarrier(
-                cmd, m_outputImage.Handle(),
+                cmd, m_naniteRenderer.OutputImage().Handle(),
                 VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -272,7 +194,7 @@ void App::RenderFrame(float deltaTime) {
 
             vkCmdBlitImage(
                 cmd,
-                m_outputImage.Handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                m_naniteRenderer.OutputImage().Handle(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 m_swapChain.Image(imageIndex), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 1, &blit, VK_FILTER_NEAREST);
         }

@@ -2,8 +2,8 @@
 
 #include "Camera.h"
 #include "ViewState.h"
+#include "nanite/NaniteRenderer.h"
 #include "rhi/GpuBuffer.h"
-#include "rhi/GpuImage.h"
 #include "rhi/SwapChain.h"
 #include "rhi/VulkanContext.h"
 #include "ui/ImGuiLayer.h"
@@ -24,11 +24,6 @@ public:
 
 private:
     void InitWindow();
-    void InitTestPipeline();
-    void CreateOutputResources(uint32_t width, uint32_t height);
-    void UpdateOutputDescriptors();
-    void DestroyTestPipeline();
-
     void ProcessInput(float deltaTime);
     void HandleResize();
     void RenderFrame(float deltaTime);
@@ -48,20 +43,16 @@ private:
     rhi::SwapChain m_swapChain;
     ui::ImGuiLayer m_imgui;
 
-    // Phase 0 end-to-end Compute verification resources
-    rhi::GpuImage m_outputImage;
     std::array<rhi::GpuBuffer, rhi::SwapChain::kMaxFramesInFlight> m_viewUbos;
-    VkDescriptorPool m_descriptorPool = VK_NULL_HANDLE;
-    VkDescriptorSetLayout m_testSetLayout = VK_NULL_HANDLE;
-    std::array<VkDescriptorSet, rhi::SwapChain::kMaxFramesInFlight> m_testSets{};
-    VkPipelineLayout m_testPipelineLayout = VK_NULL_HANDLE;
-    VkPipeline m_testPipeline = VK_NULL_HANDLE;
+    nanite::NaniteRenderer m_naniteRenderer;
 
-    Camera m_camera{ glm::vec3(-330.0f, 330.0f, -330.0f), glm::vec3(0.0f, 1.0f, 0.0f), 45.0f, -30.0f };
+    // Overview vantage point looking down at the 5x5 Mitsuba grid
+    Camera m_camera{ glm::vec3(-950.0f, 620.0f, -950.0f), glm::vec3(0.0f, 1.0f, 0.0f), 45.0f, -26.0f };
     ViewState m_viewState;
+    ui::SceneControls m_sceneControls;
 
     bool m_framebufferResized = false;
-    bool m_uiMode = true; // Start in UI mode so cursor is immediately usable; press Tab to fly
+    bool m_uiMode = true;
     bool m_firstMouse = true;
     float m_lastMouseX = 0.0f;
     float m_lastMouseY = 0.0f;

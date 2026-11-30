@@ -7,7 +7,7 @@
 ## 路线与当前进度
 
 - [x] **Phase 0**：Vulkan 1.3 模块化轻量框架搭建（CMake + VS2022、GLFW、GLM、ImGui Dynamic Rendering、Shader 自动编译、`ViewState` Reversed-Z 与冻结剔除相机、Compute -> Blit -> ImGui 端到端闭环）
-- [ ] **Phase 1**：多实例场景数据（`InstanceSceneData`）、`mitsuba.bvh` / `mitsuba.nanitemesh` 加载与标准 `VisBuffer64` 闭环
+- [x] **Phase 1**：多实例场景数据（`InstanceSceneData`）、`mitsuba.bvh` / `mitsuba.nanitemesh` 加载、零附件 Dynamic Rendering `HWRasterize`（`vkCmdDrawIndirect`）与标准 Reversed-Z `VisBuffer64` 解析闭环（支持 Clusters / Triangles / Instances / LOD / Depth 视图）
 - [ ] **Phase 2**：GPU 并行 Instance / BVH / Cluster 剔除（视锥剔除 + 无缝双边 LOD 选择）
 - [ ] **Phase 3**：HW / SW 混合光栅化管线（Compute Software Rasterizer + 背面/亚像素剔除）
 - [ ] **Phase 4**：Two-Pass HZB 遮挡剔除（Main Pass + Post Pass 零闪烁补画）
@@ -28,6 +28,7 @@ NaniteWithVulkan/
     ├── Camera.*            # 自由漫游相机 (GLM)
     ├── ViewState.*         # ViewConstants UBO、Reversed-Z 投影、视锥提取与冻结剔除相机
     ├── rhi/                # Vulkan 1.3 轻量封装 (VulkanContext / SwapChain / GpuBuffer / GpuImage / BarrierHelper / PipelineHelper)
+    ├── nanite/             # Nanite 数据结构、资产加载与渲染管线 (NaniteTypes / NaniteAsset / NaniteRenderer)
     └── ui/                 # ImGui 调试面板 (ImGuiLayer)
 ```
 

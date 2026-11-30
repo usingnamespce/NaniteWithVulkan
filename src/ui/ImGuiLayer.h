@@ -7,6 +7,7 @@
 
 #include <GLFW/glfw3.h>
 #include <cstdint>
+#include <vector>
 
 namespace ui {
 
@@ -16,10 +17,18 @@ struct FrameStats {
     uint32_t width = 0;
     uint32_t height = 0;
     bool uiMode = false;
-    // GPU culling counters (populated in Phase 1~5)
+    // GPU culling / raster stats
     uint32_t visibleInstances = 0;
     uint32_t visibleClustersHW = 0;
     uint32_t visibleClustersSW = 0;
+    uint32_t maxTrianglesSubmitted = 0;
+};
+
+struct SceneControls {
+    int gridDim = 5;
+    int selectedMipIndex = 0;
+    std::vector<uint32_t> availableMips;
+    bool dirty = false;
 };
 
 class ImGuiLayer {
@@ -34,7 +43,7 @@ public:
     void Shutdown();
 
     void BeginFrame();
-    void DrawDebugPanel(const FrameStats& stats, Camera& camera, ViewState& viewState);
+    void DrawDebugPanel(const FrameStats& stats, Camera& camera, ViewState& viewState, SceneControls& sceneControls);
     void Render(VkCommandBuffer cmd, VkImageView targetView, VkExtent2D extent);
 
 private:
