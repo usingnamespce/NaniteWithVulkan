@@ -1,0 +1,29 @@
+# Build outputs
+build/
+out/
+x64/
+Win32/
+Debug/
+Release/
+
+# Visual Studio
+.vs/
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.pdb
+*.ilk
+*.obj
+*.idb
+*.ipdb
+*.iobj
+
+# Compiled shaders
+shader/spv/
+*.spv
+
+# Runtime / Editor artifacts
+imgui.ini
+*.rdc
+*.log
