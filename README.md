@@ -8,7 +8,7 @@
 
 - [x] **Phase 0**：Vulkan 1.3 模块化轻量框架搭建（CMake + VS2022、GLFW、GLM、ImGui Dynamic Rendering、Shader 自动编译、`ViewState` Reversed-Z 与冻结剔除相机、Compute -> Blit -> ImGui 端到端闭环）
 - [x] **Phase 1**：多实例场景数据（`InstanceSceneData`）、`mitsuba.bvh` / `mitsuba.nanitemesh` 加载、零附件 Dynamic Rendering `HWRasterize`（`vkCmdDrawIndirect`）与标准 Reversed-Z `VisBuffer64` 解析闭环（支持 Clusters / Triangles / Instances / LOD / Depth 视图）
-- [ ] **Phase 2**：GPU 并行 Instance / BVH / Cluster 剔除（视锥剔除 + 无缝双边 LOD 选择）
+- [x] **Phase 2**：GPU 并行 Instance / BVH / Cluster 剔除（乒乓队列 + `vkCmdDispatchIndirect` 动态深度遍历、内部与叶节点统一视锥剔除与无缝 LOD 判定、双 UBO 冻结剔除相机、零停顿 GPU 统计回读）
 - [ ] **Phase 3**：HW / SW 混合光栅化管线（Compute Software Rasterizer + 背面/亚像素剔除）
 - [ ] **Phase 4**：Two-Pass HZB 遮挡剔除（Main Pass + Post Pass 零闪烁补画）
 - [ ] **Phase 5**：基于 `VisBuffer64` 的延迟解析着色与 8 种 Nanite Debug 可视化视图

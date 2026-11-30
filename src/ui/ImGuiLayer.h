@@ -7,7 +7,6 @@
 
 #include <GLFW/glfw3.h>
 #include <cstdint>
-#include <vector>
 
 namespace ui {
 
@@ -17,17 +16,21 @@ struct FrameStats {
     uint32_t width = 0;
     uint32_t height = 0;
     bool uiMode = false;
-    // GPU culling / raster stats
+
+    uint32_t totalInstances = 0;
     uint32_t visibleInstances = 0;
+    uint32_t visitedNodes = 0;
+    uint32_t candidateClusters = 0;
     uint32_t visibleClustersHW = 0;
     uint32_t visibleClustersSW = 0;
-    uint32_t maxTrianglesSubmitted = 0;
+    uint32_t frustumCulledNodes = 0;
+    uint32_t lodCulledNodes = 0;
 };
 
 struct SceneControls {
     int gridDim = 5;
-    int selectedMipIndex = 0;
-    std::vector<uint32_t> availableMips;
+    bool enableFrustumCulling = true;
+    bool enableLodCulling = true;
     bool dirty = false;
 };
 

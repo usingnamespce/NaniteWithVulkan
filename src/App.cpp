@@ -5,6 +5,7 @@
 #include "imgui_impl_glfw.h"
 
 #include <algorithm>
+#include <iostream>
 #include <stdexcept>
 
 App::App() {
@@ -18,14 +19,16 @@ App::App() {
     m_imgui.Init(m_window, m_ctx, m_swapChain);
 
     for (uint32_t i = 0; i < rhi::SwapChain::kMaxFramesInFlight; ++i) {
-        m_viewUbos[i].InitHostVisible(
-            m_ctx, sizeof(ViewConstants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "ViewConstantsUBO");
+        m_renderViewUbos[i].InitHostVisible(
+            m_ctx, sizeof(ViewConstants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "RenderViewConstantsUBO");
+        m_cullingViewUbos[i].InitHostVisible(
+            m_ctx, sizeof(ViewConstants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "CullingViewConstantsUBO");
     }
 
-    m_naniteRenderer.Init(m_ctx, m_viewUbos, m_swapChain.Extent().width, m_swapChain.Extent().height);
-    m_sceneControls.availableMips = m_naniteRenderer.AvailableMipLevels();
+    m_naniteRenderer.Init(
+        m_ctx, m_renderViewUbos, m_cullingViewUbos,
+        m_swapChain.Extent().width, m_swapChain.Extent().height);
     m_sceneControls.gridDim = 5;
-    m_sceneControls.selectedMipIndex = 0;
 
     SetUIMode(m_uiMode);
 }
@@ -33,9 +36,8 @@ App::App() {
 App::~App() {
     m_ctx.WaitIdle();
     m_naniteRenderer.Shutdown();
-    for (auto& ubo : m_viewUbos) {
-        ubo.Destroy();
-    }
+    for (auto& ubo : m_cullingViewUbos) ubo.Destroy();
+    for (auto& ubo : m_renderViewUbos) ubo.Destroy();
     m_imgui.Shutdown();
     m_swapChain.Shutdown();
     m_ctx.Shutdown();
@@ -52,7 +54,7 @@ void App::InitWindow() {
         throw std::runtime_error("Failed to initialize GLFW.");
     }
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    m_window = glfwCreateWindow(kInitialWidth, kInitialHeight, "NaniteWithVulkan (Phase 1)", nullptr, nullptr);
+    m_window = glfwCreateWindow(kInitialWidth, kInitialHeight, "NaniteWithVulkan (Phase 2)", nullptr, nullptr);
     if (!m_window) {
         glfwTerminate();
         throw std::runtime_error("Failed to create GLFW window.");
@@ -88,13 +90,22 @@ void App::Run(uint32_t maxFrames) {
 
         ProcessInput(deltaTime);
 
-        if (m_sceneControls.dirty && !m_sceneControls.availableMips.empty()) {
-            const uint32_t mip = m_sceneControls.availableMips[m_sceneControls.selectedMipIndex];
-            m_naniteRenderer.RebuildScene(m_sceneControls.gridDim, mip);
+        if (m_sceneControls.dirty) {
+            m_naniteRenderer.RebuildScene(m_sceneControls.gridDim);
             m_sceneControls.dirty = false;
         }
 
         RenderFrame(deltaTime);
+    }
+
+    if (maxFrames > 0) {
+        const auto& s = m_naniteRenderer.Stats();
+        std::cout << "[SmokeStats] VisibleInstances=" << s.visibleInstances << "/" << s.totalInstances
+                  << " VisitedNodes=" << s.visitedNodes
+                  << " FrustumCulledNodes=" << s.frustumCulledNodes
+                  << " LodCulledNodes=" << s.lodCulledNodes
+                  << " CandidateClusters=" << s.candidateClusters
+                  << " VisibleClustersHW=" << s.visibleClustersHW << "\n";
     }
 }
 
@@ -144,8 +155,12 @@ void App::RenderFrame(float deltaTime) {
     const uint32_t frameSlot = m_swapChain.CurrentFrameIndex();
     VkCommandBuffer cmd = m_swapChain.CurrentCommandBuffer();
 
+    // Fence for this frameSlot has already signaled in AcquireNextImage -> zero-stall readback
+    m_naniteRenderer.ReadbackStats(frameSlot);
+
     m_viewState.Update(m_camera, extent.width, extent.height, m_frameIndex);
-    m_viewUbos[frameSlot].Update(&m_viewState.RenderConstants(), sizeof(ViewConstants));
+    m_renderViewUbos[frameSlot].Update(&m_viewState.RenderConstants(), sizeof(ViewConstants));
+    m_cullingViewUbos[frameSlot].Update(&m_viewState.CullingConstants(), sizeof(ViewConstants));
 
     m_imgui.BeginFrame();
     const auto& rStats = m_naniteRenderer.Stats();
@@ -155,11 +170,19 @@ void App::RenderFrame(float deltaTime) {
     stats.width = extent.width;
     stats.height = extent.height;
     stats.uiMode = m_uiMode;
-    stats.visibleInstances = rStats.instanceCount;
+    stats.totalInstances = rStats.totalInstances;
+    stats.visibleInstances = rStats.visibleInstances;
+    stats.visitedNodes = rStats.visitedNodes;
+    stats.candidateClusters = rStats.candidateClusters;
     stats.visibleClustersHW = rStats.visibleClustersHW;
     stats.visibleClustersSW = rStats.visibleClustersSW;
-    stats.maxTrianglesSubmitted = rStats.maxTrianglesSubmitted;
+    stats.frustumCulledNodes = rStats.frustumCulledNodes;
+    stats.lodCulledNodes = rStats.lodCulledNodes;
     m_imgui.DrawDebugPanel(stats, m_camera, m_viewState, m_sceneControls);
+
+    nanite::CullingConfig cullConfig{};
+    cullConfig.enableFrustumCulling = m_sceneControls.enableFrustumCulling;
+    cullConfig.enableLodCulling = m_sceneControls.enableLodCulling;
 
     VkCommandBufferBeginInfo beginInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -168,8 +191,8 @@ void App::RenderFrame(float deltaTime) {
     {
         SCOPED_GPU_EVENT(m_ctx, cmd, "Frame");
 
-        // 1. Nanite pipeline (VisBufferClear -> HWRasterize -> VisBufferResolve)
-        m_naniteRenderer.RecordFrame(cmd, frameSlot, extent);
+        // 1. Nanite GPU-Driven pipeline (Init -> InstanceCull -> BvhTraversal -> ClusterCull -> HWRasterize -> Resolve)
+        m_naniteRenderer.RecordFrame(cmd, frameSlot, extent, cullConfig);
 
         // 2. Blit Nanite output image to swapchain
         {

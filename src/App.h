@@ -43,7 +43,8 @@ private:
     rhi::SwapChain m_swapChain;
     ui::ImGuiLayer m_imgui;
 
-    std::array<rhi::GpuBuffer, rhi::SwapChain::kMaxFramesInFlight> m_viewUbos;
+    std::array<rhi::GpuBuffer, rhi::SwapChain::kMaxFramesInFlight> m_renderViewUbos;
+    std::array<rhi::GpuBuffer, rhi::SwapChain::kMaxFramesInFlight> m_cullingViewUbos;
     nanite::NaniteRenderer m_naniteRenderer;
 
     // Overview vantage point looking down at the 5x5 Mitsuba grid

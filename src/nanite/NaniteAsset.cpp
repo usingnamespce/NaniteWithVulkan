@@ -12,6 +12,7 @@ namespace nanite {
 namespace {
 
 constexpr uint32_t kHierarchyNodeSizeBytes = 208; // 4 children * 13 uint32s * 4 bytes
+constexpr uint32_t kNodeStrideU32 = kHierarchyNodeSizeBytes / sizeof(uint32_t); // 52
 constexpr uint32_t kMaxClustersPerGroupBits = 9;
 constexpr uint32_t kMaxGroupPartsBits = 5;
 
@@ -52,10 +53,29 @@ void NaniteAsset::LoadFromFiles(const std::string& bvhPath, const std::string& m
 
     ParseBvhMetadata();
 
-    std::cout << "[NaniteAsset] Loaded BVH (" << m_numNodes << " nodes, "
-              << m_totalClusters << " clusters across " << m_availableMipLevels.size()
+    std::cout << "[NaniteAsset] Loaded BVH (" << m_numNodes << " nodes, maxDepth=" << m_maxBvhDepth
+              << ", " << m_totalClusters << " clusters across " << m_availableMipLevels.size()
               << " mip levels) & Mesh (" << m_pageCount << " pages, "
               << m_meshBytes.size() << " bytes)\n";
+}
+
+uint32_t NaniteAsset::ComputeBvhDepth(uint32_t nodeIdx, uint32_t depth) const {
+    if (nodeIdx >= m_numNodes) {
+        return depth;
+    }
+    const auto* rawU32 = reinterpret_cast<const uint32_t*>(m_bvhBytes.data());
+    const uint32_t base = nodeIdx * kNodeStrideU32;
+    uint32_t maxD = depth;
+    for (uint32_t childIdx = 0; childIdx < 4; ++childIdx) {
+        const uint32_t misc2 = rawU32[base + 48 + childIdx];
+        const bool enabled = (misc2 != 0u);
+        const bool isLeaf = (misc2 != 0xFFFFFFFFu);
+        if (enabled && !isLeaf) {
+            const uint32_t childNode = rawU32[base + 32 + childIdx * 4 + 3];
+            maxD = std::max(maxD, ComputeBvhDepth(childNode, depth + 1));
+        }
+    }
+    return maxD;
 }
 
 void NaniteAsset::ParseBvhMetadata() {
@@ -67,7 +87,6 @@ void NaniteAsset::ParseBvhMetadata() {
     glm::vec3 maxB(std::numeric_limits<float>::lowest());
 
     const auto* rawU32 = reinterpret_cast<const uint32_t*>(m_bvhBytes.data());
-    constexpr uint32_t kNodeStrideU32 = kHierarchyNodeSizeBytes / sizeof(uint32_t); // 52
 
     for (uint32_t nodeIdx = 0; nodeIdx < m_numNodes; ++nodeIdx) {
         const uint32_t base = nodeIdx * kNodeStrideU32;
@@ -79,7 +98,6 @@ void NaniteAsset::ParseBvhMetadata() {
                 continue;
             }
 
-            // Unpack box bounds center (raw1.xyz) and extent (raw2.xyz)
             glm::vec3 boxCenter{};
             glm::vec3 boxExtent{};
             std::memcpy(&boxCenter, &rawU32[base + 16 + childIdx * 4], sizeof(glm::vec3));
@@ -105,6 +123,8 @@ void NaniteAsset::ParseBvhMetadata() {
     for (const auto& [mip, _] : m_clustersByMip) {
         m_availableMipLevels.push_back(mip);
     }
+
+    m_maxBvhDepth = (m_numNodes > 0) ? ComputeBvhDepth(0, 0) : 0;
 
     m_localBoundsCenter = 0.5f * (minB + maxB);
     m_localBoundsExtent = 0.5f * (maxB - minB);

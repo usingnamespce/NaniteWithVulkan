@@ -1,0 +1,48 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) writeonly buffer NodeState0SSBO
+{
+    QueueDispatchState state;
+} uNodeState0;
+
+layout(set = 0, binding = 1, std430) writeonly buffer NodeState1SSBO
+{
+    QueueDispatchState state;
+} uNodeState1;
+
+layout(set = 0, binding = 2, std430) writeonly buffer ClusterStateSSBO
+{
+    QueueDispatchState state;
+} uClusterState;
+
+layout(set = 0, binding = 3, std430) writeonly buffer HWDrawArgsSSBO
+{
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+} uHWDrawArgs;
+
+layout(set = 0, binding = 4, std430) writeonly buffer CountersSSBO
+{
+    CullingCounters counters;
+} uCounters;
+
+void main()
+{
+    uNodeState0.state = QueueDispatchState(0u, 1u, 1u, 0u);
+    uNodeState1.state = QueueDispatchState(0u, 1u, 1u, 0u);
+    uClusterState.state = QueueDispatchState(0u, 1u, 1u, 0u);
+
+    uHWDrawArgs.vertexCount = 384u;
+    uHWDrawArgs.instanceCount = 0u;
+    uHWDrawArgs.firstVertex = 0u;
+    uHWDrawArgs.firstInstance = 0u;
+
+    uCounters.counters = CullingCounters(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+}

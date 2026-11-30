@@ -6,7 +6,6 @@
 
 #include <iostream>
 #include <stdexcept>
-#include <string>
 
 namespace ui {
 
@@ -81,7 +80,7 @@ void ImGuiLayer::BeginFrame() {
 
 void ImGuiLayer::DrawDebugPanel(const FrameStats& stats, Camera& camera, ViewState& viewState, SceneControls& sceneControls) {
     ImGui::SetNextWindowPos(ImVec2(12.0f, 12.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(340.0f, 0.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(350.0f, 0.0f), ImGuiCond_FirstUseEver);
 
     if (ImGui::Begin("Nanite Debug Panel")) {
         ImGui::Text("FPS: %.1f (%.2f ms)", stats.fps, stats.frameTimeMs);
@@ -98,27 +97,21 @@ void ImGuiLayer::DrawDebugPanel(const FrameStats& stats, Camera& camera, ViewSta
             viewState.SetFreezeCulling(frozen);
         }
 
-        ImGui::SeparatorText("Scene (Phase 1 Controls)");
-        static const char* kGridNames[] = { "1 x 1 (1)", "3 x 3 (9)", "5 x 5 (25)", "7 x 7 (49)" };
-        static constexpr int kGridDims[] = { 1, 3, 5, 7 };
+        ImGui::SeparatorText("Scene & Culling (Phase 2)");
+        static const char* kGridNames[] = { "1 x 1 (1)", "3 x 3 (9)", "5 x 5 (25)", "7 x 7 (49)", "10 x 10 (100)" };
+        static constexpr int kGridDims[] = { 1, 3, 5, 7, 10 };
         int gridIdx = 2;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 5; ++i) {
             if (kGridDims[i] == sceneControls.gridDim) { gridIdx = i; break; }
         }
         if (ImGui::Combo("Instance Grid", &gridIdx, kGridNames, IM_ARRAYSIZE(kGridNames))) {
             sceneControls.gridDim = kGridDims[gridIdx];
             sceneControls.dirty = true;
         }
+        ImGui::Checkbox("Enable Frustum Culling", &sceneControls.enableFrustumCulling);
+        ImGui::Checkbox("Enable LOD Culling", &sceneControls.enableLodCulling);
 
-        if (!sceneControls.availableMips.empty()) {
-            const int maxIdx = static_cast<int>(sceneControls.availableMips.size()) - 1;
-            const std::string mipLabel = "Mip " + std::to_string(sceneControls.availableMips[sceneControls.selectedMipIndex]);
-            if (ImGui::SliderInt("Manual Mip", &sceneControls.selectedMipIndex, 0, maxIdx, mipLabel.c_str())) {
-                sceneControls.dirty = true;
-            }
-        }
-
-        ImGui::SeparatorText("Nanite Settings");
+        ImGui::SeparatorText("Nanite Visualization");
         static const char* kViewNames[] = {
             "Lit (Phase 5)", "Clusters", "Triangles", "Instances",
             "HWR vs SWR (Phase 3)", "LOD Level", "Depth / HZB", "Overdraw (Phase 5)"
@@ -130,11 +123,14 @@ void ImGuiLayer::DrawDebugPanel(const FrameStats& stats, Camera& camera, ViewSta
         ImGui::SliderFloat("LOD Error (px)", &viewState.lodErrorThresholdPixels, 0.25f, 8.0f, "%.2f");
         ImGui::SliderFloat("HW Edge Thresh (px)", &viewState.hwRasterEdgePixels, 4.0f, 128.0f, "%.1f");
 
-        ImGui::SeparatorText("GPU Stats");
-        ImGui::Text("Visible Instances   : %u", stats.visibleInstances);
+        ImGui::SeparatorText("GPU Culling Stats (Live)");
+        ImGui::Text("Visible Instances   : %u / %u", stats.visibleInstances, stats.totalInstances);
+        ImGui::Text("Visited BVH Nodes   : %u", stats.visitedNodes);
+        ImGui::Text("Frustum Culled Nodes: %u", stats.frustumCulledNodes);
+        ImGui::Text("LOD Culled Nodes    : %u", stats.lodCulledNodes);
+        ImGui::Text("Candidate Clusters  : %u", stats.candidateClusters);
         ImGui::Text("Visible Clusters HW : %u", stats.visibleClustersHW);
         ImGui::Text("Visible Clusters SW : %u", stats.visibleClustersSW);
-        ImGui::Text("Max Tris Submitted  : %.2f M", static_cast<float>(stats.maxTrianglesSubmitted) / 1e6f);
     }
     ImGui::End();
 }

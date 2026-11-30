@@ -1,0 +1,188 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants
+{
+    uint instanceCount;
+    uint flags;
+    uint maxNodes;
+    uint maxClusters;
+} uPush;
+
+layout(set = 0, binding = 0, std140) uniform CullingViewUBO
+{
+    ViewConstantsData uCullingView;
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer InstanceSSBO
+{
+    InstanceSceneData instances[];
+} uInstances;
+
+layout(set = 0, binding = 2, std430) readonly buffer HierarchySSBO
+{
+    uint data[];
+} uBvhBuffer;
+
+layout(set = 0, binding = 3, std430) readonly buffer InNodeQueueSSBO
+{
+    NodeQueueItem items[];
+} uInNodeQueue;
+
+layout(set = 0, binding = 4, std430) readonly buffer InNodeStateSSBO
+{
+    QueueDispatchState state;
+} uInNodeState;
+
+layout(set = 0, binding = 5, std430) writeonly buffer OutNodeQueueSSBO
+{
+    NodeQueueItem items[];
+} uOutNodeQueue;
+
+layout(set = 0, binding = 6, std430) buffer OutNodeStateSSBO
+{
+    QueueDispatchState state;
+} uOutNodeState;
+
+layout(set = 0, binding = 7, std430) writeonly buffer CandidateClusterSSBO
+{
+    CandidateCluster clusters[];
+} uCandidateClusters;
+
+layout(set = 0, binding = 8, std430) buffer ClusterStateSSBO
+{
+    QueueDispatchState state;
+} uClusterState;
+
+layout(set = 0, binding = 9, std430) buffer CountersSSBO
+{
+    CullingCounters counters;
+} uCounters;
+
+HierarchyNodeSlice GetHierarchyNodeSlice(uint nodeIndex, uint childIndex)
+{
+    uint base = nodeIndex * NANITE_HIERARCHY_NODE_STRIDE_U32;
+    uint i0 = base + childIndex * 4u;
+    uvec4 raw0 = uvec4(uBvhBuffer.data[i0], uBvhBuffer.data[i0 + 1u], uBvhBuffer.data[i0 + 2u], uBvhBuffer.data[i0 + 3u]);
+    uint i1 = base + 16u + childIndex * 4u;
+    uvec4 raw1 = uvec4(uBvhBuffer.data[i1], uBvhBuffer.data[i1 + 1u], uBvhBuffer.data[i1 + 2u], uBvhBuffer.data[i1 + 3u]);
+    uint i2 = base + 32u + childIndex * 4u;
+    uvec4 raw2 = uvec4(uBvhBuffer.data[i2], uBvhBuffer.data[i2 + 1u], uBvhBuffer.data[i2 + 2u], uBvhBuffer.data[i2 + 3u]);
+    uint raw3 = uBvhBuffer.data[base + 48u + childIndex];
+    return UnpackHierarchyNodeSlice(raw0, raw1, raw2, raw3);
+}
+
+bool ShouldVisitChild(HierarchyNodeSlice slice, mat4 model, float maxScale)
+{
+    if (isinf(slice.maxParentLodError))
+    {
+        return true;
+    }
+
+    vec3 centerWS = (model * vec4(slice.lodBounds.xyz, 1.0)).xyz;
+    vec4 sphereViewRel = vec4(centerWS - uCullingView.cameraPosWS.xyz, slice.lodBounds.w * maxScale);
+    bool isOrtho = (uCullingView.proj[3][3] >= 1.0);
+    vec2 projectedScales = GetProjectedEdgeScales(
+        sphereViewRel, uCullingView.viewForwardWS.xyz, uCullingView.nearFar.x, isOrtho);
+
+    float lodScale = uCullingView.cameraPosWS.w;
+    float threshold = lodScale * slice.maxParentLodError * maxScale;
+    return projectedScales.x <= threshold;
+}
+
+void main()
+{
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid >= uInNodeState.state.count)
+    {
+        return;
+    }
+
+    NodeQueueItem item = uInNodeQueue.items[tid];
+    InstanceSceneData inst = uInstances.instances[item.instanceId];
+    float maxScale = GetMatrixMaxScale(inst.modelMatrix);
+
+    bool enableFrustum = (uPush.flags & CULL_FLAG_FRUSTUM) != 0u;
+    bool enableLod = (uPush.flags & CULL_FLAG_LOD) != 0u;
+
+    atomicAdd(uCounters.counters.visitedNodes, 1u);
+
+    for (uint childIdx = 0u; childIdx < 4u; ++childIdx)
+    {
+        HierarchyNodeSlice slice = GetHierarchyNodeSlice(item.nodeIndex, childIdx);
+        if (!slice.bEnabled)
+        {
+            continue;
+        }
+
+        // 1. Frustum culling (applied uniformly to BOTH internal and leaf nodes)
+        if (enableFrustum)
+        {
+            if (!IsBoxInFrustum(slice.boxBoundsCenter, slice.boxBoundsExtent,
+                                inst.modelMatrix, uCullingView.frustumPlanes))
+            {
+                atomicAdd(uCounters.counters.frustumCulledNodes, 1u);
+                continue;
+            }
+        }
+
+        // 2. LOD error culling (applied uniformly to BOTH internal and leaf nodes!)
+        bool bVisit = true;
+        if (enableLod)
+        {
+            bVisit = ShouldVisitChild(slice, inst.modelMatrix, maxScale);
+        }
+        else if (slice.bLeaf)
+        {
+            // When LOD culling is disabled for A/B comparison, render Mip 0 leaves only
+            bVisit = (slice.mipLevel == 0u);
+        }
+
+        if (!bVisit)
+        {
+            atomicAdd(uCounters.counters.lodCulledNodes, 1u);
+            continue;
+        }
+
+        // 3. Emit internal child node or expand leaf clusters
+        if (!slice.bLeaf)
+        {
+            uint slot = atomicAdd(uOutNodeState.state.count, 1u);
+            if (slot < uPush.maxNodes)
+            {
+                uOutNodeQueue.items[slot] = NodeQueueItem(item.instanceId, slice.childStartReference);
+                uint groups = (slot + 1u + 63u) / 64u;
+                atomicMax(uOutNodeState.state.groupX, groups);
+            }
+        }
+        else
+        {
+            uint clusterCount = slice.numChildren;
+            if (clusterCount > 0u)
+            {
+                uint baseSlot = atomicAdd(uClusterState.state.count, clusterCount);
+                uint pageIndex = slice.childStartReference >> 8;
+                uint clusterOffsetInPage = slice.childStartReference & 0xFFu;
+
+                uint clampedEnd = min(baseSlot + clusterCount, uPush.maxClusters);
+                for (uint c = baseSlot; c < clampedEnd; ++c)
+                {
+                    uint localC = c - baseSlot;
+                    uCandidateClusters.clusters[c] = CandidateCluster(
+                        item.instanceId, pageIndex, clusterOffsetInPage + localC, slice.mipLevel);
+                }
+
+                if (clampedEnd > baseSlot)
+                {
+                    uint groups = (clampedEnd + 63u) / 64u;
+                    atomicMax(uClusterState.state.groupX, groups);
+                    atomicAdd(uCounters.counters.candidateClusters, clampedEnd - baseSlot);
+                }
+            }
+        }
+    }
+}

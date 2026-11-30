@@ -1,0 +1,145 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants
+{
+    uint instanceCount;
+    uint flags;
+    uint maxNodes;
+    uint maxClusters;
+} uPush;
+
+layout(set = 0, binding = 0, std140) uniform CullingViewUBO
+{
+    ViewConstantsData uCullingView;
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer InstanceSSBO
+{
+    InstanceSceneData instances[];
+} uInstances;
+
+layout(set = 0, binding = 2, std430) readonly buffer ClusterPageSSBO
+{
+    uint data[];
+} uClusterPageData;
+
+layout(set = 0, binding = 3, std430) readonly buffer CandidateClusterSSBO
+{
+    CandidateCluster clusters[];
+} uCandidateClusters;
+
+layout(set = 0, binding = 4, std430) readonly buffer ClusterStateSSBO
+{
+    QueueDispatchState state;
+} uClusterState;
+
+layout(set = 0, binding = 5, std430) writeonly buffer VisibleClusterSSBO
+{
+    VisibleCluster clusters[];
+} uVisibleClusters;
+
+layout(set = 0, binding = 6, std430) buffer HWDrawArgsSSBO
+{
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+} uHWDrawArgs;
+
+layout(set = 0, binding = 7, std430) buffer CountersSSBO
+{
+    CullingCounters counters;
+} uCounters;
+
+ClusterInfo GetClusterInfo(uint pageIndex, uint clusterIndexInPage)
+{
+    ClusterInfo info;
+    uint pageBaseOffset = uClusterPageData.data[1u + pageIndex] >> 2;
+    uint clusterCountOnPage = uClusterPageData.data[pageBaseOffset];
+    uint clusterBaseOffsetLocal = uClusterPageData.data[pageBaseOffset + 1u + clusterIndexInPage] >> 2;
+    uint clusterBaseOffset = pageBaseOffset + 1u + clusterCountOnPage + clusterBaseOffsetLocal;
+
+    info.baseOffset = clusterBaseOffset;
+    info.indexOffsetLocal = uClusterPageData.data[clusterBaseOffset] >> 2;
+    info.indexCount = uClusterPageData.data[clusterBaseOffset + 1u];
+
+    uvec4 rawBounds = uvec4(
+        uClusterPageData.data[clusterBaseOffset + 2u],
+        uClusterPageData.data[clusterBaseOffset + 3u],
+        uClusterPageData.data[clusterBaseOffset + 4u],
+        uClusterPageData.data[clusterBaseOffset + 5u]
+    );
+    info.lodBounds = uintBitsToFloat(rawBounds);
+
+    vec2 errEdge = unpackHalf2x16(uClusterPageData.data[clusterBaseOffset + 6u]);
+    info.lodError = errEdge.x;
+    info.edgeLength = errEdge.y;
+    return info;
+}
+
+void main()
+{
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid >= uClusterState.state.count)
+    {
+        return;
+    }
+
+    CandidateCluster cand = uCandidateClusters.clusters[tid];
+    InstanceSceneData inst = uInstances.instances[cand.instanceId];
+    ClusterInfo cluster = GetClusterInfo(cand.pageIndex, cand.clusterIndexInPage);
+
+    float maxScale = GetMatrixMaxScale(inst.modelMatrix);
+    vec3 centerWS = (inst.modelMatrix * vec4(cluster.lodBounds.xyz, 1.0)).xyz;
+    float radiusWS = cluster.lodBounds.w * maxScale;
+
+    bool enableFrustum = (uPush.flags & CULL_FLAG_FRUSTUM) != 0u;
+    bool enableLod = (uPush.flags & CULL_FLAG_LOD) != 0u;
+
+    // 1. Cluster bounding sphere frustum culling
+    if (enableFrustum)
+    {
+        if (!IsSphereInFrustum(centerWS, radiusWS, uCullingView.frustumPlanes))
+        {
+            return;
+        }
+    }
+
+    // 2. Seamless LOD termination: parent failed (checked at BVH leaf), now verify this cluster meets error threshold
+    if (enableLod && cluster.lodError > 0.0)
+    {
+        vec4 sphereViewRel = vec4(centerWS - uCullingView.cameraPosWS.xyz, radiusWS);
+        bool isOrtho = (uCullingView.proj[3][3] >= 1.0);
+        float projectedEdgeScale = GetProjectedEdgeScales(
+            sphereViewRel, uCullingView.viewForwardWS.xyz, uCullingView.nearFar.x, isOrtho).x;
+
+        float lodScale = uCullingView.cameraPosWS.w;
+        if (projectedEdgeScale <= cluster.lodError * lodScale * maxScale)
+        {
+            return;
+        }
+    }
+
+    // 3. Emit to VisibleClusters (Phase 3 will split HW vs SW here using cluster.edgeLength & lodScaleHW)
+    uint outIdx = atomicAdd(uHWDrawArgs.instanceCount, 1u);
+    if (outIdx < uPush.maxClusters)
+    {
+        VisibleCluster vc;
+        vc.instanceId = cand.instanceId;
+        vc.pageIndex = cand.pageIndex;
+        vc.clusterIndexInPage = cand.clusterIndexInPage;
+        vc.flags = (cand.mipLevel & 0xFFu) << 8; // bit0=0 (HW)
+        uVisibleClusters.clusters[outIdx] = vc;
+        atomicAdd(uCounters.counters.visibleClustersHW, 1u);
+    }
+    else
+    {
+        // Clamp instanceCount to buffer capacity so HWRasterize never reads out-of-bounds
+        atomicMin(uHWDrawArgs.instanceCount, uPush.maxClusters);
+    }
+}

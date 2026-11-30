@@ -1,0 +1,70 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants
+{
+    uint instanceCount;
+    uint flags;
+    uint maxNodes;
+    uint maxClusters;
+} uPush;
+
+layout(set = 0, binding = 0, std140) uniform CullingViewUBO
+{
+    ViewConstantsData uCullingView;
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer InstanceSSBO
+{
+    InstanceSceneData instances[];
+} uInstances;
+
+layout(set = 0, binding = 2, std430) writeonly buffer NodeQueue0SSBO
+{
+    NodeQueueItem items[];
+} uOutNodeQueue;
+
+layout(set = 0, binding = 3, std430) buffer NodeState0SSBO
+{
+    QueueDispatchState state;
+} uOutNodeState;
+
+layout(set = 0, binding = 4, std430) buffer CountersSSBO
+{
+    CullingCounters counters;
+} uCounters;
+
+void main()
+{
+    uint instId = gl_GlobalInvocationID.x;
+    if (instId >= uPush.instanceCount)
+    {
+        return;
+    }
+
+    InstanceSceneData inst = uInstances.instances[instId];
+    bool enableFrustum = (uPush.flags & CULL_FLAG_FRUSTUM) != 0u;
+
+    if (enableFrustum)
+    {
+        if (!IsBoxInFrustum(inst.localBoundsCenterRadius.xyz, inst.localBoundsExtentRoot.xyz,
+                            inst.modelMatrix, uCullingView.frustumPlanes))
+        {
+            return;
+        }
+    }
+
+    uint slot = atomicAdd(uOutNodeState.state.count, 1u);
+    if (slot < uPush.maxNodes)
+    {
+        uint rootNodeIdx = floatBitsToUint(inst.localBoundsExtentRoot.w);
+        uOutNodeQueue.items[slot] = NodeQueueItem(instId, rootNodeIdx);
+        uint groups = (slot + 1u + 63u) / 64u;
+        atomicMax(uOutNodeState.state.groupX, groups);
+        atomicAdd(uCounters.counters.visibleInstances, 1u);
+    }
+}

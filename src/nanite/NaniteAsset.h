@@ -28,11 +28,13 @@ public:
     glm::vec3 LocalBoundsExtent() const { return m_localBoundsExtent; }
     float LocalBoundsRadius() const { return m_localBoundsRadius; }
     uint32_t NumNodes() const { return m_numNodes; }
+    uint32_t MaxBvhDepth() const { return m_maxBvhDepth; }
     uint32_t TotalClusters() const { return m_totalClusters; }
     uint32_t PageCount() const { return m_pageCount; }
 
 private:
     void ParseBvhMetadata();
+    uint32_t ComputeBvhDepth(uint32_t nodeIdx, uint32_t depth) const;
 
     std::vector<uint8_t> m_bvhBytes;
     std::vector<uint8_t> m_meshBytes;
@@ -41,6 +43,7 @@ private:
     rhi::GpuBuffer m_clusterPageBuffer;
 
     uint32_t m_numNodes = 0;
+    uint32_t m_maxBvhDepth = 0;
     uint32_t m_pageCount = 0;
     uint32_t m_totalClusters = 0;
 
