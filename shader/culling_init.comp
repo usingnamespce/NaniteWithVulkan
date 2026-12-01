@@ -33,6 +33,13 @@ layout(set = 0, binding = 4, std430) writeonly buffer CountersSSBO
     CullingCounters counters;
 } uCounters;
 
+layout(set = 0, binding = 5, std430) writeonly buffer SWDispatchArgsSSBO
+{
+    uint groupX;
+    uint groupY;
+    uint groupZ;
+} uSWDispatchArgs;
+
 void main()
 {
     uNodeState0.state = QueueDispatchState(0u, 1u, 1u, 0u);
@@ -43,6 +50,10 @@ void main()
     uHWDrawArgs.instanceCount = 0u;
     uHWDrawArgs.firstVertex = 0u;
     uHWDrawArgs.firstInstance = 0u;
+
+    uSWDispatchArgs.groupX = 0u;
+    uSWDispatchArgs.groupY = 1u;
+    uSWDispatchArgs.groupZ = 1u;
 
     uCounters.counters = CullingCounters(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
 }

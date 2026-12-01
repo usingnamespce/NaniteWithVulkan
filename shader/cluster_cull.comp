@@ -56,6 +56,13 @@ layout(set = 0, binding = 7, std430) buffer CountersSSBO
     CullingCounters counters;
 } uCounters;
 
+layout(set = 0, binding = 8, std430) buffer SWDispatchArgsSSBO
+{
+    uint groupX;
+    uint groupY;
+    uint groupZ;
+} uSWDispatchArgs;
+
 ClusterInfo GetClusterInfo(uint pageIndex, uint clusterIndexInPage)
 {
     ClusterInfo info;
@@ -100,6 +107,7 @@ void main()
 
     bool enableFrustum = (uPush.flags & CULL_FLAG_FRUSTUM) != 0u;
     bool enableLod = (uPush.flags & CULL_FLAG_LOD) != 0u;
+    bool forceHW = (uPush.flags & CULL_FLAG_FORCE_HW) != 0u;
 
     // 1. Cluster bounding sphere frustum culling
     if (enableFrustum)
@@ -110,14 +118,14 @@ void main()
         }
     }
 
-    // 2. Seamless LOD termination: parent failed (checked at BVH leaf), now verify this cluster meets error threshold
+    vec4 sphereViewRel = vec4(centerWS - uCullingView.cameraPosWS.xyz, radiusWS);
+    bool isOrtho = (uCullingView.proj[3][3] >= 1.0);
+    float projectedEdgeScale = GetProjectedEdgeScales(
+        sphereViewRel, uCullingView.viewForwardWS.xyz, uCullingView.nearFar.x, isOrtho).x;
+
+    // 2. Seamless LOD termination
     if (enableLod && cluster.lodError > 0.0)
     {
-        vec4 sphereViewRel = vec4(centerWS - uCullingView.cameraPosWS.xyz, radiusWS);
-        bool isOrtho = (uCullingView.proj[3][3] >= 1.0);
-        float projectedEdgeScale = GetProjectedEdgeScales(
-            sphereViewRel, uCullingView.viewForwardWS.xyz, uCullingView.nearFar.x, isOrtho).x;
-
         float lodScale = uCullingView.cameraPosWS.w;
         if (projectedEdgeScale <= cluster.lodError * lodScale * maxScale)
         {
@@ -125,21 +133,49 @@ void main()
         }
     }
 
-    // 3. Emit to VisibleClusters (Phase 3 will split HW vs SW here using cluster.edgeLength & lodScaleHW)
-    uint outIdx = atomicAdd(uHWDrawArgs.instanceCount, 1u);
-    if (outIdx < uPush.maxClusters)
+    // 3. HW vs SW split: small micro-polygon clusters that don't cross near plane go to Compute SW rasterizer
+    float zView = dot(uCullingView.viewForwardWS.xyz, sphereViewRel.xyz);
+    float distSq = dot(sphereViewRel.xyz, sphereViewRel.xyz);
+    bool crossesNear = (zView - radiusWS <= uCullingView.nearFar.x) || (distSq <= radiusWS * radiusWS);
+    float lodScaleHW = uCullingView.viewForwardWS.w;
+    bool useSW = (!forceHW) && (!crossesNear) &&
+                 (projectedEdgeScale >= abs(cluster.edgeLength) * maxScale * lodScaleHW);
+
+    if (useSW)
     {
-        VisibleCluster vc;
-        vc.instanceId = cand.instanceId;
-        vc.pageIndex = cand.pageIndex;
-        vc.clusterIndexInPage = cand.clusterIndexInPage;
-        vc.flags = (cand.mipLevel & 0xFFu) << 8; // bit0=0 (HW)
-        uVisibleClusters.clusters[outIdx] = vc;
-        atomicAdd(uCounters.counters.visibleClustersHW, 1u);
+        uint swIdx = atomicAdd(uSWDispatchArgs.groupX, 1u);
+        if (swIdx < uPush.maxClusters)
+        {
+            uint outIdx = uPush.maxClusters - 1u - swIdx;
+            VisibleCluster vc;
+            vc.instanceId = cand.instanceId;
+            vc.pageIndex = cand.pageIndex;
+            vc.clusterIndexInPage = cand.clusterIndexInPage;
+            vc.flags = ((cand.mipLevel & 0xFFu) << 8) | CLUSTER_FLAG_SW;
+            uVisibleClusters.clusters[outIdx] = vc;
+            atomicAdd(uCounters.counters.visibleClustersSW, 1u);
+        }
+        else
+        {
+            atomicMin(uSWDispatchArgs.groupX, uPush.maxClusters);
+        }
     }
     else
     {
-        // Clamp instanceCount to buffer capacity so HWRasterize never reads out-of-bounds
-        atomicMin(uHWDrawArgs.instanceCount, uPush.maxClusters);
+        uint hwIdx = atomicAdd(uHWDrawArgs.instanceCount, 1u);
+        if (hwIdx < uPush.maxClusters)
+        {
+            VisibleCluster vc;
+            vc.instanceId = cand.instanceId;
+            vc.pageIndex = cand.pageIndex;
+            vc.clusterIndexInPage = cand.clusterIndexInPage;
+            vc.flags = (cand.mipLevel & 0xFFu) << 8; // bit 0 = 0 (HW)
+            uVisibleClusters.clusters[hwIdx] = vc;
+            atomicAdd(uCounters.counters.visibleClustersHW, 1u);
+        }
+        else
+        {
+            atomicMin(uHWDrawArgs.instanceCount, uPush.maxClusters);
+        }
     }
 }

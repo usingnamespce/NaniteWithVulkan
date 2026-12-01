@@ -26,6 +26,7 @@ struct RendererStats {
 struct CullingConfig {
     bool enableFrustumCulling = true;
     bool enableLodCulling = true;
+    bool forceAllHW = false;
 };
 
 class NaniteRenderer {
@@ -77,6 +78,7 @@ private:
     rhi::GpuBuffer m_clusterStateBuffer;
     rhi::GpuBuffer m_visibleClustersBuffer;
     rhi::GpuBuffer m_hwDrawIndirectBuffer;
+    rhi::GpuBuffer m_swDispatchIndirectBuffer;
     rhi::GpuBuffer m_cullingCountersBuffer;
     std::array<rhi::GpuBuffer, rhi::SwapChain::kMaxFramesInFlight> m_statsReadbackBuffers;
     std::array<bool, rhi::SwapChain::kMaxFramesInFlight> m_slotHasStats{};
@@ -94,6 +96,7 @@ private:
     VkDescriptorSetLayout m_clusterCullSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_clearSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_hwRasterSetLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_swRasterSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_resolveSetLayout = VK_NULL_HANDLE;
 
     VkDescriptorSet m_cullInitSet = VK_NULL_HANDLE;
@@ -102,6 +105,7 @@ private:
     std::array<VkDescriptorSet, rhi::SwapChain::kMaxFramesInFlight> m_clusterCullSets{};
     std::array<VkDescriptorSet, rhi::SwapChain::kMaxFramesInFlight> m_clearSets{};
     std::array<VkDescriptorSet, rhi::SwapChain::kMaxFramesInFlight> m_hwRasterSets{};
+    std::array<VkDescriptorSet, rhi::SwapChain::kMaxFramesInFlight> m_swRasterSets{};
     std::array<VkDescriptorSet, rhi::SwapChain::kMaxFramesInFlight> m_resolveSets{};
 
     // Pipelines
@@ -122,6 +126,9 @@ private:
 
     VkPipelineLayout m_hwRasterPipelineLayout = VK_NULL_HANDLE;
     VkPipeline m_hwRasterPipeline = VK_NULL_HANDLE;
+
+    VkPipelineLayout m_swRasterPipelineLayout = VK_NULL_HANDLE;
+    VkPipeline m_swRasterPipeline = VK_NULL_HANDLE;
 
     VkPipelineLayout m_resolvePipelineLayout = VK_NULL_HANDLE;
     VkPipeline m_resolvePipeline = VK_NULL_HANDLE;

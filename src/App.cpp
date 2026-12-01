@@ -54,7 +54,7 @@ void App::InitWindow() {
         throw std::runtime_error("Failed to initialize GLFW.");
     }
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    m_window = glfwCreateWindow(kInitialWidth, kInitialHeight, "NaniteWithVulkan (Phase 2)", nullptr, nullptr);
+    m_window = glfwCreateWindow(kInitialWidth, kInitialHeight, "NaniteWithVulkan (Phase 3)", nullptr, nullptr);
     if (!m_window) {
         glfwTerminate();
         throw std::runtime_error("Failed to create GLFW window.");
@@ -105,7 +105,8 @@ void App::Run(uint32_t maxFrames) {
                   << " FrustumCulledNodes=" << s.frustumCulledNodes
                   << " LodCulledNodes=" << s.lodCulledNodes
                   << " CandidateClusters=" << s.candidateClusters
-                  << " VisibleClustersHW=" << s.visibleClustersHW << "\n";
+                  << " VisibleClustersHW=" << s.visibleClustersHW
+                  << " VisibleClustersSW=" << s.visibleClustersSW << "\n";
     }
 }
 
@@ -183,6 +184,7 @@ void App::RenderFrame(float deltaTime) {
     nanite::CullingConfig cullConfig{};
     cullConfig.enableFrustumCulling = m_sceneControls.enableFrustumCulling;
     cullConfig.enableLodCulling = m_sceneControls.enableLodCulling;
+    cullConfig.forceAllHW = m_sceneControls.forceAllHW;
 
     VkCommandBufferBeginInfo beginInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;

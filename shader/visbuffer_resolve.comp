@@ -58,6 +58,18 @@ void main()
         {
             color = IntToColor(vc.instanceId + 1u);
         }
+        else if (debugMode == 4) // HWR vs SWR
+        {
+            float shade = 0.65 + 0.35 * fract(float(MurmurMix((vc.pageIndex << 8) | vc.clusterIndexInPage)) * (1.0 / 4294967295.0));
+            if ((vc.flags & CLUSTER_FLAG_SW) != 0u)
+            {
+                color = vec3(0.15, 0.45, 0.95) * shade; // SW = Blue
+            }
+            else
+            {
+                color = vec3(0.18, 0.85, 0.35) * shade; // HW = Green
+            }
+        }
         else if (debugMode == 5) // LOD Level
         {
             color = HeatmapColor(float(mipLevel) / 10.0);

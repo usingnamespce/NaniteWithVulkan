@@ -110,11 +110,12 @@ void ImGuiLayer::DrawDebugPanel(const FrameStats& stats, Camera& camera, ViewSta
         }
         ImGui::Checkbox("Enable Frustum Culling", &sceneControls.enableFrustumCulling);
         ImGui::Checkbox("Enable LOD Culling", &sceneControls.enableLodCulling);
+        ImGui::Checkbox("Force All HW (A/B)", &sceneControls.forceAllHW);
 
         ImGui::SeparatorText("Nanite Visualization");
         static const char* kViewNames[] = {
             "Lit (Phase 5)", "Clusters", "Triangles", "Instances",
-            "HWR vs SWR (Phase 3)", "LOD Level", "Depth / HZB", "Overdraw (Phase 5)"
+            "HWR vs SWR", "LOD Level", "Depth / HZB", "Overdraw (Phase 5)"
         };
         int viewIdx = static_cast<int>(viewState.debugViewMode);
         if (ImGui::Combo("Debug View", &viewIdx, kViewNames, IM_ARRAYSIZE(kViewNames))) {

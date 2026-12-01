@@ -6,8 +6,11 @@
 #define NANITE_MAX_RESOURCE_PAGES_BITS     16u
 #define NANITE_HIERARCHY_NODE_STRIDE_U32   52u // 208 bytes / 4
 
-#define CULL_FLAG_FRUSTUM 1u
-#define CULL_FLAG_LOD     2u
+#define CULL_FLAG_FRUSTUM  1u
+#define CULL_FLAG_LOD      2u
+#define CULL_FLAG_FORCE_HW 4u
+
+#define CLUSTER_FLAG_SW    1u
 
 struct ViewConstantsData
 {

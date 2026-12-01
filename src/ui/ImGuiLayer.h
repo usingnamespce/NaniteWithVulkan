@@ -31,6 +31,7 @@ struct SceneControls {
     int gridDim = 5;
     bool enableFrustumCulling = true;
     bool enableLodCulling = true;
+    bool forceAllHW = false;
     bool dirty = false;
 };
 
