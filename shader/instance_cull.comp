@@ -11,6 +11,8 @@ layout(push_constant) uniform PushConstants
     uint flags;
     uint maxNodes;
     uint maxClusters;
+    uint hzbMaxMip;
+    uint pad0;
 } uPush;
 
 layout(set = 0, binding = 0, std140) uniform CullingViewUBO
@@ -38,6 +40,18 @@ layout(set = 0, binding = 4, std430) buffer CountersSSBO
     CullingCounters counters;
 } uCounters;
 
+layout(set = 0, binding = 5) uniform sampler2D uPrevHzb;
+
+layout(set = 0, binding = 6, std430) writeonly buffer PostNodeQueue0SSBO
+{
+    NodeQueueItem items[];
+} uPostNodeQueue;
+
+layout(set = 0, binding = 7, std430) buffer PostNodeState0SSBO
+{
+    QueueDispatchState state;
+} uPostNodeState;
+
 void main()
 {
     uint instId = gl_GlobalInvocationID.x;
@@ -48,6 +62,7 @@ void main()
 
     InstanceSceneData inst = uInstances.instances[instId];
     bool enableFrustum = (uPush.flags & CULL_FLAG_FRUSTUM) != 0u;
+    bool enableHzb = (uPush.flags & CULL_FLAG_HZB) != 0u;
 
     if (enableFrustum)
     {
@@ -58,10 +73,29 @@ void main()
         }
     }
 
+    uint rootNodeIdx = floatBitsToUint(inst.localBoundsExtentRoot.w);
+
+    if (enableHzb)
+    {
+        if (IsLocalBoxOccludedByHZB(inst.localBoundsCenterRadius.xyz, inst.localBoundsExtentRoot.xyz,
+                                    inst.modelMatrix, uCullingView.prevViewProj,
+                                    uPrevHzb, uCullingView.viewRect.xy, int(uPush.hzbMaxMip)))
+        {
+            uint postSlot = atomicAdd(uPostNodeState.state.count, 1u);
+            if (postSlot < uPush.maxNodes)
+            {
+                uPostNodeQueue.items[postSlot] = NodeQueueItem(instId, rootNodeIdx);
+                uint groups = (postSlot + 1u + 63u) / 64u;
+                atomicMax(uPostNodeState.state.groupX, groups);
+                atomicAdd(uCounters.counters.mainOccludedInstances, 1u);
+            }
+            return;
+        }
+    }
+
     uint slot = atomicAdd(uOutNodeState.state.count, 1u);
     if (slot < uPush.maxNodes)
     {
-        uint rootNodeIdx = floatBitsToUint(inst.localBoundsExtentRoot.w);
         uOutNodeQueue.items[slot] = NodeQueueItem(instId, rootNodeIdx);
         uint groups = (slot + 1u + 63u) / 64u;
         atomicMax(uOutNodeState.state.groupX, groups);

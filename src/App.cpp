@@ -54,7 +54,7 @@ void App::InitWindow() {
         throw std::runtime_error("Failed to initialize GLFW.");
     }
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    m_window = glfwCreateWindow(kInitialWidth, kInitialHeight, "NaniteWithVulkan (Phase 3)", nullptr, nullptr);
+    m_window = glfwCreateWindow(kInitialWidth, kInitialHeight, "NaniteWithVulkan (Phase 4)", nullptr, nullptr);
     if (!m_window) {
         glfwTerminate();
         throw std::runtime_error("Failed to create GLFW window.");
@@ -102,11 +102,11 @@ void App::Run(uint32_t maxFrames) {
         const auto& s = m_naniteRenderer.Stats();
         std::cout << "[SmokeStats] VisibleInstances=" << s.visibleInstances << "/" << s.totalInstances
                   << " VisitedNodes=" << s.visitedNodes
-                  << " FrustumCulledNodes=" << s.frustumCulledNodes
-                  << " LodCulledNodes=" << s.lodCulledNodes
-                  << " CandidateClusters=" << s.candidateClusters
-                  << " VisibleClustersHW=" << s.visibleClustersHW
-                  << " VisibleClustersSW=" << s.visibleClustersSW << "\n";
+                  << " MainOccluded(I=" << s.mainOccludedInstances
+                  << ",N=" << s.mainOccludedNodes
+                  << ",C=" << s.mainOccludedClusters << ")"
+                  << " MainHW/SW=" << s.visibleClustersHW << "/" << s.visibleClustersSW
+                  << " PostHW/SW=" << s.postVisibleClustersHW << "/" << s.postVisibleClustersSW << "\n";
     }
 }
 
@@ -179,12 +179,21 @@ void App::RenderFrame(float deltaTime) {
     stats.visibleClustersSW = rStats.visibleClustersSW;
     stats.frustumCulledNodes = rStats.frustumCulledNodes;
     stats.lodCulledNodes = rStats.lodCulledNodes;
+    stats.mainOccludedInstances = rStats.mainOccludedInstances;
+    stats.mainOccludedNodes = rStats.mainOccludedNodes;
+    stats.mainOccludedClusters = rStats.mainOccludedClusters;
+    stats.postVisibleClustersHW = rStats.postVisibleClustersHW;
+    stats.postVisibleClustersSW = rStats.postVisibleClustersSW;
+    stats.hzbMipCount = m_naniteRenderer.HzbMipCount();
     m_imgui.DrawDebugPanel(stats, m_camera, m_viewState, m_sceneControls);
 
     nanite::CullingConfig cullConfig{};
     cullConfig.enableFrustumCulling = m_sceneControls.enableFrustumCulling;
     cullConfig.enableLodCulling = m_sceneControls.enableLodCulling;
+    cullConfig.enableHzbOcclusion = m_sceneControls.enableHzbOcclusion;
     cullConfig.forceAllHW = m_sceneControls.forceAllHW;
+    cullConfig.isCullingFrozen = m_viewState.IsCullingFrozen();
+    cullConfig.hzbPreviewMip = m_sceneControls.hzbPreviewMip;
 
     VkCommandBufferBeginInfo beginInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;

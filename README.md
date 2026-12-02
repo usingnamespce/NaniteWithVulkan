@@ -10,7 +10,7 @@
 - [x] **Phase 1**：多实例场景数据（`InstanceSceneData`）、`mitsuba.bvh` / `mitsuba.nanitemesh` 加载、零附件 Dynamic Rendering `HWRasterize`（`vkCmdDrawIndirect`）与标准 Reversed-Z `VisBuffer64` 解析闭环（支持 Clusters / Triangles / Instances / LOD / Depth 视图）
 - [x] **Phase 2**：GPU 并行 Instance / BVH / Cluster 剔除（乒乓队列 + `vkCmdDispatchIndirect` 动态深度遍历、内部与叶节点统一视锥剔除与无缝 LOD 判定、双 UBO 冻结剔除相机、零停顿 GPU 统计回读）
 - [x] **Phase 3**：HW / SW 混合光栅化管线（双端 `VisibleClusters` 缓冲、128 线程 Compute Software Rasterizer、256 顶点 Shared Memory 缓存、CW 背面/视口/亚像素剔除、Top-Left 填充规则、`HWR vs SWR` 视图与 `Force All HW` 对比开关）
-- [ ] **Phase 4**：Two-Pass HZB 遮挡剔除（Main Pass + Post Pass 零闪烁补画）
+- [x] **Phase 4**：Two-Pass HZB 遮挡剔除（非 2 的幂保守 Reversed-Z 最小深度金字塔、`PrevHZB` / `CurrHZB` 乒乓历史对、Main Pass 遮挡入队 + Post Pass 无覆盖追加补画、冻结相机 HZB 保护与逐级 Mip 预览）
 - [ ] **Phase 5**：基于 `VisBuffer64` 的延迟解析着色与 8 种 Nanite Debug 可视化视图
 
 ## 目录结构

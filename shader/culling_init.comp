@@ -40,6 +40,37 @@ layout(set = 0, binding = 5, std430) writeonly buffer SWDispatchArgsSSBO
     uint groupZ;
 } uSWDispatchArgs;
 
+// Post Pass state buffers
+layout(set = 0, binding = 6, std430) writeonly buffer PostNodeState0SSBO
+{
+    QueueDispatchState state;
+} uPostNodeState0;
+
+layout(set = 0, binding = 7, std430) writeonly buffer PostNodeState1SSBO
+{
+    QueueDispatchState state;
+} uPostNodeState1;
+
+layout(set = 0, binding = 8, std430) writeonly buffer PostClusterStateSSBO
+{
+    QueueDispatchState state;
+} uPostClusterState;
+
+layout(set = 0, binding = 9, std430) writeonly buffer PostHWDrawArgsSSBO
+{
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+} uPostHWDrawArgs;
+
+layout(set = 0, binding = 10, std430) writeonly buffer PostSWDispatchArgsSSBO
+{
+    uint groupX;
+    uint groupY;
+    uint groupZ;
+} uPostSWDispatchArgs;
+
 void main()
 {
     uNodeState0.state = QueueDispatchState(0u, 1u, 1u, 0u);
@@ -55,5 +86,18 @@ void main()
     uSWDispatchArgs.groupY = 1u;
     uSWDispatchArgs.groupZ = 1u;
 
-    uCounters.counters = CullingCounters(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    uPostNodeState0.state = QueueDispatchState(0u, 1u, 1u, 0u);
+    uPostNodeState1.state = QueueDispatchState(0u, 1u, 1u, 0u);
+    uPostClusterState.state = QueueDispatchState(0u, 1u, 1u, 0u);
+
+    uPostHWDrawArgs.vertexCount = 384u;
+    uPostHWDrawArgs.instanceCount = 0u;
+    uPostHWDrawArgs.firstVertex = 0u;
+    uPostHWDrawArgs.firstInstance = 0u;
+
+    uPostSWDispatchArgs.groupX = 0u;
+    uPostSWDispatchArgs.groupY = 1u;
+    uPostSWDispatchArgs.groupZ = 1u;
+
+    uCounters.counters = CullingCounters(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
 }

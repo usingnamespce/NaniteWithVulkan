@@ -6,6 +6,7 @@
 
 #include <iostream>
 #include <stdexcept>
+#include <string>
 
 namespace ui {
 
@@ -80,11 +81,11 @@ void ImGuiLayer::BeginFrame() {
 
 void ImGuiLayer::DrawDebugPanel(const FrameStats& stats, Camera& camera, ViewState& viewState, SceneControls& sceneControls) {
     ImGui::SetNextWindowPos(ImVec2(12.0f, 12.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(350.0f, 0.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(360.0f, 0.0f), ImGuiCond_FirstUseEver);
 
     if (ImGui::Begin("Nanite Debug Panel")) {
         ImGui::Text("FPS: %.1f (%.2f ms)", stats.fps, stats.frameTimeMs);
-        ImGui::Text("Resolution: %u x %u", stats.width, stats.height);
+        ImGui::Text("Resolution: %u x %u (HZB Mips: %u)", stats.width, stats.height, stats.hzbMipCount);
         ImGui::Text("Input Mode: %s [Tab]", stats.uiMode ? "UI (Cursor Free)" : "Camera (Cursor Locked)");
 
         ImGui::SeparatorText("Camera");
@@ -97,7 +98,7 @@ void ImGuiLayer::DrawDebugPanel(const FrameStats& stats, Camera& camera, ViewSta
             viewState.SetFreezeCulling(frozen);
         }
 
-        ImGui::SeparatorText("Scene & Culling (Phase 2)");
+        ImGui::SeparatorText("Scene & Culling");
         static const char* kGridNames[] = { "1 x 1 (1)", "3 x 3 (9)", "5 x 5 (25)", "7 x 7 (49)", "10 x 10 (100)" };
         static constexpr int kGridDims[] = { 1, 3, 5, 7, 10 };
         int gridIdx = 2;
@@ -110,6 +111,7 @@ void ImGuiLayer::DrawDebugPanel(const FrameStats& stats, Camera& camera, ViewSta
         }
         ImGui::Checkbox("Enable Frustum Culling", &sceneControls.enableFrustumCulling);
         ImGui::Checkbox("Enable LOD Culling", &sceneControls.enableLodCulling);
+        ImGui::Checkbox("Enable Two-Pass HZB Occlusion", &sceneControls.enableHzbOcclusion);
         ImGui::Checkbox("Force All HW (A/B)", &sceneControls.forceAllHW);
 
         ImGui::SeparatorText("Nanite Visualization");
@@ -121,17 +123,24 @@ void ImGuiLayer::DrawDebugPanel(const FrameStats& stats, Camera& camera, ViewSta
         if (ImGui::Combo("Debug View", &viewIdx, kViewNames, IM_ARRAYSIZE(kViewNames))) {
             viewState.debugViewMode = static_cast<DebugViewMode>(viewIdx);
         }
+        if (viewState.debugViewMode == DebugViewMode::DepthHZB) {
+            const int maxMip = (stats.hzbMipCount > 0) ? static_cast<int>(stats.hzbMipCount) - 1 : 0;
+            const std::string mipLabel = (sceneControls.hzbPreviewMip < 0)
+                ? "VisBuffer Depth"
+                : ("HZB Mip " + std::to_string(sceneControls.hzbPreviewMip));
+            ImGui::SliderInt("HZB Preview Mip", &sceneControls.hzbPreviewMip, -1, maxMip, mipLabel.c_str());
+        }
         ImGui::SliderFloat("LOD Error (px)", &viewState.lodErrorThresholdPixels, 0.25f, 8.0f, "%.2f");
         ImGui::SliderFloat("HW Edge Thresh (px)", &viewState.hwRasterEdgePixels, 4.0f, 128.0f, "%.1f");
 
         ImGui::SeparatorText("GPU Culling Stats (Live)");
-        ImGui::Text("Visible Instances   : %u / %u", stats.visibleInstances, stats.totalInstances);
+        ImGui::Text("Main Visible Inst   : %u / %u", stats.visibleInstances, stats.totalInstances);
         ImGui::Text("Visited BVH Nodes   : %u", stats.visitedNodes);
-        ImGui::Text("Frustum Culled Nodes: %u", stats.frustumCulledNodes);
-        ImGui::Text("LOD Culled Nodes    : %u", stats.lodCulledNodes);
-        ImGui::Text("Candidate Clusters  : %u", stats.candidateClusters);
-        ImGui::Text("Visible Clusters HW : %u", stats.visibleClustersHW);
-        ImGui::Text("Visible Clusters SW : %u", stats.visibleClustersSW);
+        ImGui::Text("Frustum / LOD Cull  : %u / %u", stats.frustumCulledNodes, stats.lodCulledNodes);
+        ImGui::Text("Main HZB Occluded   : I=%u N=%u C=%u",
+                    stats.mainOccludedInstances, stats.mainOccludedNodes, stats.mainOccludedClusters);
+        ImGui::Text("Main Visible HW/SW  : %u / %u", stats.visibleClustersHW, stats.visibleClustersSW);
+        ImGui::Text("Post Visible HW/SW  : %u / %u", stats.postVisibleClustersHW, stats.postVisibleClustersSW);
     }
     ImGui::End();
 }

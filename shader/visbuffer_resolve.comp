@@ -6,6 +6,11 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+layout(push_constant) uniform ResolvePush
+{
+    int hzbPreviewMip; // -1 = VisBuffer depth, >= 0 = HZB mip level preview
+} uResolvePush;
+
 layout(set = 0, binding = 0, std140) uniform ViewUBO
 {
     ViewConstantsData uView;
@@ -22,6 +27,20 @@ layout(set = 0, binding = 2, std430) readonly buffer VisibleClusterSSBO
 } uVisibleClusters;
 
 layout(set = 0, binding = 3, rgba8) uniform writeonly image2D uOutputImage;
+layout(set = 0, binding = 4) uniform sampler2D uCurrHzb;
+
+float DepthToPreviewGray(float depth)
+{
+    if (depth <= 0.0)
+    {
+        return 0.0;
+    }
+    float zNear = uView.nearFar.x;
+    float zFar = uView.nearFar.y;
+    float linearDepth = (zNear * zFar) / max(zNear + depth * (zFar - zNear), 1e-5);
+    float visDepth = 1.0 - clamp(linearDepth / 3500.0, 0.0, 1.0);
+    return pow(visDepth, 1.5);
+}
 
 void main()
 {
@@ -29,6 +48,21 @@ void main()
     ivec2 resolution = ivec2(uView.viewRect.xy);
     if (any(greaterThanEqual(pixel, resolution)))
     {
+        return;
+    }
+
+    int debugMode = int(uView.nearFar.w + 0.5);
+
+    // Direct HZB pyramid mip preview when Debug View == Depth / HZB and hzbPreviewMip >= 0
+    if (debugMode == 6 && uResolvePush.hzbPreviewMip >= 0)
+    {
+        int mip = uResolvePush.hzbPreviewMip;
+        ivec2 mipSize = textureSize(uCurrHzb, mip);
+        vec2 uv = (vec2(pixel) + 0.5) * uView.viewRect.zw;
+        ivec2 coord = clamp(ivec2(floor(uv * vec2(mipSize))), ivec2(0), mipSize - ivec2(1));
+        float hzbDepth = texelFetch(uCurrHzb, coord, mip).r;
+        float g = DepthToPreviewGray(hzbDepth);
+        imageStore(uOutputImage, pixel, vec4(vec3(g), 1.0));
         return;
     }
 
@@ -48,7 +82,6 @@ void main()
 
         VisibleCluster vc = uVisibleClusters.clusters[visClusterIdx];
         uint mipLevel = (vc.flags >> 8) & 0xFFu;
-        int debugMode = int(uView.nearFar.w + 0.5);
 
         if (debugMode == 2) // Triangles
         {
@@ -74,15 +107,11 @@ void main()
         {
             color = HeatmapColor(float(mipLevel) / 10.0);
         }
-        else if (debugMode == 6) // Depth / HZB (Reversed-Z linearized preview)
+        else if (debugMode == 6) // Depth (VisBuffer Reversed-Z)
         {
-            float zNear = uView.nearFar.x;
-            float zFar = uView.nearFar.y;
-            float linearDepth = (zNear * zFar) / max(zNear + depth * (zFar - zNear), 1e-5);
-            float visDepth = 1.0 - clamp(linearDepth / 3500.0, 0.0, 1.0);
-            color = vec3(pow(visDepth, 1.5));
+            color = vec3(DepthToPreviewGray(depth));
         }
-        else // Clusters (default & fallback for Lit/HWRvsSWR/Overdraw before Phase 3~5)
+        else // Clusters
         {
             color = IntToColor((vc.pageIndex << 8) | vc.clusterIndexInPage);
         }

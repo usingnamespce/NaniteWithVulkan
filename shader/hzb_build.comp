@@ -1,0 +1,66 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+
+// Conservative Reversed-Z HZB depth pyramid builder (R32_SFLOAT).
+// mode 0: extract 32-bit Reversed-Z depth from VisBuffer64 high 32 bits into Mip 0.
+// mode 1: conservative MIN reduction (farthest depth in Reversed-Z) from srcMip -> dstMip;
+//         for odd source dimensions, the last column/row includes a 3rd source texel (up to 3x3).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform HzbBuildPush
+{
+    int mode;
+    int dstWidth;
+    int dstHeight;
+    int srcWidth;
+    int srcHeight;
+} uPush;
+
+layout(set = 0, binding = 0, std430) readonly buffer VisBuffer64SSBO
+{
+    uint64_t data[];
+} uVisBuffer64;
+
+layout(set = 0, binding = 1, r32f) uniform readonly image2D uSrcMip;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D uDstMip;
+
+void main()
+{
+    ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+    if (dst.x >= uPush.dstWidth || dst.y >= uPush.dstHeight)
+    {
+        return;
+    }
+
+    if (uPush.mode == 0)
+    {
+        uint64_t visVal = uVisBuffer64.data[dst.y * uPush.dstWidth + dst.x];
+        float depth = uintBitsToFloat(uint(visVal >> 32));
+        imageStore(uDstMip, dst, vec4(depth, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    ivec2 lo = dst * 2;
+    ivec2 hi = lo + ivec2(1);
+    if ((uPush.srcWidth & 1) != 0 && dst.x == uPush.dstWidth - 1)
+    {
+        hi.x += 1;
+    }
+    if ((uPush.srcHeight & 1) != 0 && dst.y == uPush.dstHeight - 1)
+    {
+        hi.y += 1;
+    }
+    hi = min(hi, ivec2(uPush.srcWidth - 1, uPush.srcHeight - 1));
+
+    float minZ = 1.0; // Reversed-Z: smaller is farther -> conservative occluder bound
+    for (int y = lo.y; y <= hi.y; ++y)
+    {
+        for (int x = lo.x; x <= hi.x; ++x)
+        {
+            minZ = min(minZ, imageLoad(uSrcMip, ivec2(x, y)).r);
+        }
+    }
+
+    imageStore(uDstMip, dst, vec4(minZ, 0.0, 0.0, 0.0));
+}

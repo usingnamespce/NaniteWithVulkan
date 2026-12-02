@@ -61,14 +61,32 @@ struct CullingCounters {
     uint32_t visibleClustersSW = 0;
     uint32_t frustumCulledNodes = 0;
     uint32_t lodCulledNodes = 0;
-    uint32_t pad0 = 0;
+    uint32_t mainOccludedInstances = 0;
+    uint32_t mainOccludedNodes = 0;
+    uint32_t mainOccludedClusters = 0;
+    uint32_t postVisibleClustersHW = 0;
+    uint32_t postVisibleClustersSW = 0;
 };
 
 struct CullingPushConstants {
     uint32_t instanceCount = 0;
-    uint32_t flags = 0; // bit 0 = enableFrustumCull, bit 1 = enableLodCull
+    uint32_t flags = 0; // bit0=Frustum, bit1=LOD, bit2=ForceHW, bit3=HZB, bit4=PostPass
     uint32_t maxNodes = 0;
     uint32_t maxClusters = 0;
+    uint32_t hzbMaxMip = 0;
+    uint32_t pad0 = 0;
+};
+
+struct HzbBuildPushConstants {
+    int32_t mode = 0;      // 0 = extract Mip 0 from VisBuffer64, 1 = conservative min downsample
+    int32_t dstWidth = 0;
+    int32_t dstHeight = 0;
+    int32_t srcWidth = 0;
+    int32_t srcHeight = 0;
+};
+
+struct ResolvePushConstants {
+    int32_t hzbPreviewMip = -1; // -1 = VisBuffer depth, >= 0 = HZB mip preview
 };
 
 struct ClusterRef {

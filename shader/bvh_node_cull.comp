@@ -11,6 +11,8 @@ layout(push_constant) uniform PushConstants
     uint flags;
     uint maxNodes;
     uint maxClusters;
+    uint hzbMaxMip;
+    uint pad0;
 } uPush;
 
 layout(set = 0, binding = 0, std140) uniform CullingViewUBO
@@ -63,6 +65,29 @@ layout(set = 0, binding = 9, std430) buffer CountersSSBO
     CullingCounters counters;
 } uCounters;
 
+// HZB & Main->Post occlusion output queues
+layout(set = 0, binding = 10) uniform sampler2D uHzbTex;
+
+layout(set = 0, binding = 11, std430) writeonly buffer OccludedNodeQueueSSBO
+{
+    NodeQueueItem items[];
+} uOccludedNodeQueue;
+
+layout(set = 0, binding = 12, std430) buffer OccludedNodeStateSSBO
+{
+    QueueDispatchState state;
+} uOccludedNodeState;
+
+layout(set = 0, binding = 13, std430) writeonly buffer OccludedClusterQueueSSBO
+{
+    CandidateCluster clusters[];
+} uOccludedClusterQueue;
+
+layout(set = 0, binding = 14, std430) buffer OccludedClusterStateSSBO
+{
+    QueueDispatchState state;
+} uOccludedClusterState;
+
 HierarchyNodeSlice GetHierarchyNodeSlice(uint nodeIndex, uint childIndex)
 {
     uint base = nodeIndex * NANITE_HIERARCHY_NODE_STRIDE_U32;
@@ -108,6 +133,9 @@ void main()
 
     bool enableFrustum = (uPush.flags & CULL_FLAG_FRUSTUM) != 0u;
     bool enableLod = (uPush.flags & CULL_FLAG_LOD) != 0u;
+    bool enableHzb = (uPush.flags & CULL_FLAG_HZB) != 0u;
+    bool isPostPass = (uPush.flags & CULL_FLAG_POST_PASS) != 0u;
+    mat4 hzbVP = isPostPass ? uCullingView.viewProj : uCullingView.prevViewProj;
 
     atomicAdd(uCounters.counters.visitedNodes, 1u);
 
@@ -119,7 +147,7 @@ void main()
             continue;
         }
 
-        // 1. Frustum culling (applied uniformly to BOTH internal and leaf nodes)
+        // 1. Frustum culling (internal & leaf)
         if (enableFrustum)
         {
             if (!IsBoxInFrustum(slice.boxBoundsCenter, slice.boxBoundsExtent,
@@ -130,7 +158,7 @@ void main()
             }
         }
 
-        // 2. LOD error culling (applied uniformly to BOTH internal and leaf nodes!)
+        // 2. LOD error culling (internal & leaf)
         bool bVisit = true;
         if (enableLod)
         {
@@ -138,7 +166,6 @@ void main()
         }
         else if (slice.bLeaf)
         {
-            // When LOD culling is disabled for A/B comparison, render Mip 0 leaves only
             bVisit = (slice.mipLevel == 0u);
         }
 
@@ -148,7 +175,50 @@ void main()
             continue;
         }
 
-        // 3. Emit internal child node or expand leaf clusters
+        // 3. HZB Occlusion Culling
+        if (enableHzb)
+        {
+            if (IsLocalBoxOccludedByHZB(slice.boxBoundsCenter, slice.boxBoundsExtent,
+                                        inst.modelMatrix, hzbVP,
+                                        uHzbTex, uCullingView.viewRect.xy, int(uPush.hzbMaxMip)))
+            {
+                if (!isPostPass)
+                {
+                    atomicAdd(uCounters.counters.mainOccludedNodes, 1u);
+                    if (!slice.bLeaf)
+                    {
+                        uint pSlot = atomicAdd(uOccludedNodeState.state.count, 1u);
+                        if (pSlot < uPush.maxNodes)
+                        {
+                            uOccludedNodeQueue.items[pSlot] = NodeQueueItem(item.instanceId, slice.childStartReference);
+                            uint groups = (pSlot + 1u + 63u) / 64u;
+                            atomicMax(uOccludedNodeState.state.groupX, groups);
+                        }
+                    }
+                    else if (slice.numChildren > 0u)
+                    {
+                        uint baseSlot = atomicAdd(uOccludedClusterState.state.count, slice.numChildren);
+                        uint pageIndex = slice.childStartReference >> 8;
+                        uint clusterOffsetInPage = slice.childStartReference & 0xFFu;
+                        uint clampedEnd = min(baseSlot + slice.numChildren, uPush.maxClusters);
+                        for (uint c = baseSlot; c < clampedEnd; ++c)
+                        {
+                            uOccludedClusterQueue.clusters[c] = CandidateCluster(
+                                item.instanceId, pageIndex, clusterOffsetInPage + (c - baseSlot), slice.mipLevel);
+                        }
+                        if (clampedEnd > baseSlot)
+                        {
+                            uint groups = (clampedEnd + 63u) / 64u;
+                            atomicMax(uOccludedClusterState.state.groupX, groups);
+                        }
+                    }
+                }
+                // In Post Pass, still occluded against CurrHZB -> discard permanently
+                continue;
+            }
+        }
+
+        // 4. Emit visible internal node or expand leaf clusters
         if (!slice.bLeaf)
         {
             uint slot = atomicAdd(uOutNodeState.state.count, 1u);
@@ -159,29 +229,25 @@ void main()
                 atomicMax(uOutNodeState.state.groupX, groups);
             }
         }
-        else
+        else if (slice.numChildren > 0u)
         {
-            uint clusterCount = slice.numChildren;
-            if (clusterCount > 0u)
+            uint baseSlot = atomicAdd(uClusterState.state.count, slice.numChildren);
+            uint pageIndex = slice.childStartReference >> 8;
+            uint clusterOffsetInPage = slice.childStartReference & 0xFFu;
+
+            uint clampedEnd = min(baseSlot + slice.numChildren, uPush.maxClusters);
+            for (uint c = baseSlot; c < clampedEnd; ++c)
             {
-                uint baseSlot = atomicAdd(uClusterState.state.count, clusterCount);
-                uint pageIndex = slice.childStartReference >> 8;
-                uint clusterOffsetInPage = slice.childStartReference & 0xFFu;
+                uint localC = c - baseSlot;
+                uCandidateClusters.clusters[c] = CandidateCluster(
+                    item.instanceId, pageIndex, clusterOffsetInPage + localC, slice.mipLevel);
+            }
 
-                uint clampedEnd = min(baseSlot + clusterCount, uPush.maxClusters);
-                for (uint c = baseSlot; c < clampedEnd; ++c)
-                {
-                    uint localC = c - baseSlot;
-                    uCandidateClusters.clusters[c] = CandidateCluster(
-                        item.instanceId, pageIndex, clusterOffsetInPage + localC, slice.mipLevel);
-                }
-
-                if (clampedEnd > baseSlot)
-                {
-                    uint groups = (clampedEnd + 63u) / 64u;
-                    atomicMax(uClusterState.state.groupX, groups);
-                    atomicAdd(uCounters.counters.candidateClusters, clampedEnd - baseSlot);
-                }
+            if (clampedEnd > baseSlot)
+            {
+                uint groups = (clampedEnd + 63u) / 64u;
+                atomicMax(uClusterState.state.groupX, groups);
+                atomicAdd(uCounters.counters.candidateClusters, clampedEnd - baseSlot);
             }
         }
     }

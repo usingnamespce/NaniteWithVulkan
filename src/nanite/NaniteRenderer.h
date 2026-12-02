@@ -21,12 +21,20 @@ struct RendererStats {
     uint32_t visibleClustersSW = 0;
     uint32_t frustumCulledNodes = 0;
     uint32_t lodCulledNodes = 0;
+    uint32_t mainOccludedInstances = 0;
+    uint32_t mainOccludedNodes = 0;
+    uint32_t mainOccludedClusters = 0;
+    uint32_t postVisibleClustersHW = 0;
+    uint32_t postVisibleClustersSW = 0;
 };
 
 struct CullingConfig {
     bool enableFrustumCulling = true;
     bool enableLodCulling = true;
+    bool enableHzbOcclusion = true;
     bool forceAllHW = false;
+    bool isCullingFrozen = false;
+    int32_t hzbPreviewMip = -1;
 };
 
 class NaniteRenderer {
@@ -34,6 +42,7 @@ public:
     static constexpr uint32_t kMaxQueuedNodes = 65536;
     static constexpr uint32_t kMaxCandidateClusters = 262144;
     static constexpr uint32_t kMaxVisibleClusters = 262144;
+    static constexpr uint32_t kMaxHzbMips = 16;
 
     NaniteRenderer() = default;
     ~NaniteRenderer();
@@ -57,12 +66,14 @@ public:
 
     const rhi::GpuImage& OutputImage() const { return m_outputImage; }
     const RendererStats& Stats() const { return m_stats; }
+    uint32_t HzbMipCount() const { return m_hzbMipCount; }
 
 private:
     void CreateGpuDrivenBuffers();
     void CreatePipelines();
     void CreateResolutionResources(uint32_t width, uint32_t height);
     void UpdateDescriptors();
+    void RecordBuildHzb(VkCommandBuffer cmd, uint32_t hzbIdx, VkExtent2D extent, const char* label);
 
     const rhi::VulkanContext* m_ctx = nullptr;
     const std::array<rhi::GpuBuffer, rhi::SwapChain::kMaxFramesInFlight>* m_renderViewUbos = nullptr;
@@ -70,15 +81,24 @@ private:
 
     NaniteAsset m_asset;
 
-    // Scene & GPU-Driven buffers
+    // Scene & GPU-Driven buffers (Main + Post)
     rhi::GpuBuffer m_instanceBuffer;
     std::array<rhi::GpuBuffer, 2> m_nodeQueueBuffers;
     std::array<rhi::GpuBuffer, 2> m_nodeStateBuffers;
     rhi::GpuBuffer m_candidateClustersBuffer;
     rhi::GpuBuffer m_clusterStateBuffer;
+
+    std::array<rhi::GpuBuffer, 2> m_postNodeQueueBuffers;
+    std::array<rhi::GpuBuffer, 2> m_postNodeStateBuffers;
+    rhi::GpuBuffer m_postCandidateClustersBuffer;
+    rhi::GpuBuffer m_postClusterStateBuffer;
+
     rhi::GpuBuffer m_visibleClustersBuffer;
     rhi::GpuBuffer m_hwDrawIndirectBuffer;
     rhi::GpuBuffer m_swDispatchIndirectBuffer;
+    rhi::GpuBuffer m_postHwDrawIndirectBuffer;
+    rhi::GpuBuffer m_postSwDispatchIndirectBuffer;
+
     rhi::GpuBuffer m_cullingCountersBuffer;
     std::array<rhi::GpuBuffer, rhi::SwapChain::kMaxFramesInFlight> m_statsReadbackBuffers;
     std::array<bool, rhi::SwapChain::kMaxFramesInFlight> m_slotHasStats{};
@@ -86,6 +106,11 @@ private:
     // Resolution-dependent resources
     rhi::GpuBuffer m_visBuffer64;
     rhi::GpuImage m_outputImage;
+    std::array<rhi::GpuImage, 2> m_hzbImages;
+    VkSampler m_hzbSampler = VK_NULL_HANDLE;
+    uint32_t m_hzbMipCount = 1;
+    uint32_t m_hzbHistoryIndex = 0;
+    bool m_hzbHistoryValid = false;
 
     // Descriptor pool & layouts
     VkDescriptorPool m_descriptorPool = VK_NULL_HANDLE;
@@ -97,16 +122,20 @@ private:
     VkDescriptorSetLayout m_clearSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_hwRasterSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_swRasterSetLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_hzbBuildSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_resolveSetLayout = VK_NULL_HANDLE;
 
     VkDescriptorSet m_cullInitSet = VK_NULL_HANDLE;
-    std::array<VkDescriptorSet, rhi::SwapChain::kMaxFramesInFlight> m_instCullSets{};
-    std::array<std::array<VkDescriptorSet, 2>, rhi::SwapChain::kMaxFramesInFlight> m_bvhCullSets{};
-    std::array<VkDescriptorSet, rhi::SwapChain::kMaxFramesInFlight> m_clusterCullSets{};
+    std::array<std::array<VkDescriptorSet, 2>, rhi::SwapChain::kMaxFramesInFlight> m_instCullSets{};
+    std::array<std::array<std::array<VkDescriptorSet, 2>, 2>, rhi::SwapChain::kMaxFramesInFlight> m_mainBvhCullSets{};
+    std::array<std::array<std::array<VkDescriptorSet, 2>, 2>, rhi::SwapChain::kMaxFramesInFlight> m_postBvhCullSets{};
+    std::array<std::array<VkDescriptorSet, 2>, rhi::SwapChain::kMaxFramesInFlight> m_mainClusterCullSets{};
+    std::array<std::array<VkDescriptorSet, 2>, rhi::SwapChain::kMaxFramesInFlight> m_postClusterCullSets{};
     std::array<VkDescriptorSet, rhi::SwapChain::kMaxFramesInFlight> m_clearSets{};
     std::array<VkDescriptorSet, rhi::SwapChain::kMaxFramesInFlight> m_hwRasterSets{};
     std::array<VkDescriptorSet, rhi::SwapChain::kMaxFramesInFlight> m_swRasterSets{};
-    std::array<VkDescriptorSet, rhi::SwapChain::kMaxFramesInFlight> m_resolveSets{};
+    std::array<std::array<VkDescriptorSet, kMaxHzbMips>, 2> m_hzbBuildSets{};
+    std::array<std::array<VkDescriptorSet, 2>, rhi::SwapChain::kMaxFramesInFlight> m_resolveSets{};
 
     // Pipelines
     VkPipelineLayout m_cullInitPipelineLayout = VK_NULL_HANDLE;
@@ -129,6 +158,9 @@ private:
 
     VkPipelineLayout m_swRasterPipelineLayout = VK_NULL_HANDLE;
     VkPipeline m_swRasterPipeline = VK_NULL_HANDLE;
+
+    VkPipelineLayout m_hzbBuildPipelineLayout = VK_NULL_HANDLE;
+    VkPipeline m_hzbBuildPipeline = VK_NULL_HANDLE;
 
     VkPipelineLayout m_resolvePipelineLayout = VK_NULL_HANDLE;
     VkPipeline m_resolvePipeline = VK_NULL_HANDLE;

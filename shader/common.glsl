@@ -6,11 +6,13 @@
 #define NANITE_MAX_RESOURCE_PAGES_BITS     16u
 #define NANITE_HIERARCHY_NODE_STRIDE_U32   52u // 208 bytes / 4
 
-#define CULL_FLAG_FRUSTUM  1u
-#define CULL_FLAG_LOD      2u
-#define CULL_FLAG_FORCE_HW 4u
+#define CULL_FLAG_FRUSTUM   1u
+#define CULL_FLAG_LOD       2u
+#define CULL_FLAG_FORCE_HW  4u
+#define CULL_FLAG_HZB       8u
+#define CULL_FLAG_POST_PASS 16u
 
-#define CLUSTER_FLAG_SW    1u
+#define CLUSTER_FLAG_SW     1u
 
 struct ViewConstantsData
 {
@@ -75,7 +77,11 @@ struct CullingCounters
     uint visibleClustersSW;
     uint frustumCulledNodes;
     uint lodCulledNodes;
-    uint pad0;
+    uint mainOccludedInstances;
+    uint mainOccludedNodes;
+    uint mainOccludedClusters;
+    uint postVisibleClustersHW;
+    uint postVisibleClustersSW;
 };
 
 struct ClusterInfo
@@ -168,8 +174,106 @@ bool IsSphereInFrustum(vec3 worldCenter, float worldRadius, vec4 frustumPlanes[6
     return true;
 }
 
+// Conservative Reversed-Z HZB occlusion test for a projected 8-corner AABB.
+// Returns true ONLY when the box is strictly behind the farthest depth in its HZB footprint.
+bool IsProjectedCornersOccludedByHZB(vec4 cornersClip[8], sampler2D hzbTex, vec2 hzbSize0, int maxMip)
+{
+    vec2 minUV = vec2(1.0);
+    vec2 maxUV = vec2(0.0);
+    float maxZ = 0.0; // Reversed-Z: larger Z is nearer
+
+    for (int i = 0; i < 8; ++i)
+    {
+        vec4 c = cornersClip[i];
+        // Any corner behind or on the near plane -> conservatively visible
+        if (c.w <= 1e-4)
+        {
+            return false;
+        }
+        vec3 ndc = c.xyz / c.w;
+        vec2 uv = ndc.xy * 0.5 + 0.5;
+        minUV = min(minUV, uv);
+        maxUV = max(maxUV, uv);
+        maxZ = max(maxZ, ndc.z);
+    }
+
+    // Outside screen in previous/current HZB -> cannot prove occluded
+    if (maxUV.x <= 0.0 || maxUV.y <= 0.0 || minUV.x >= 1.0 || minUV.y >= 1.0)
+    {
+        return false;
+    }
+
+    // Nearer than near plane -> conservatively visible
+    if (maxZ >= 1.0)
+    {
+        return false;
+    }
+
+    minUV = clamp(minUV, vec2(0.0), vec2(1.0));
+    maxUV = clamp(maxUV, vec2(0.0), vec2(1.0));
+
+    vec2 rectPx = (maxUV - minUV) * hzbSize0;
+    float maxDim = max(rectPx.x, rectPx.y);
+    int mip = clamp(int(ceil(log2(max(maxDim, 1.0)))), 0, maxMip);
+
+    ivec2 mipSize = textureSize(hzbTex, mip);
+    ivec2 minT = clamp(ivec2(floor(minUV * vec2(mipSize))), ivec2(0), mipSize - ivec2(1));
+    ivec2 maxT = clamp(ivec2(floor(maxUV * vec2(mipSize))), ivec2(0), mipSize - ivec2(1));
+
+    if ((maxT.x - minT.x > 1 || maxT.y - minT.y > 1) && mip < maxMip)
+    {
+        mip += 1;
+        mipSize = textureSize(hzbTex, mip);
+        minT = clamp(ivec2(floor(minUV * vec2(mipSize))), ivec2(0), mipSize - ivec2(1));
+        maxT = clamp(ivec2(floor(maxUV * vec2(mipSize))), ivec2(0), mipSize - ivec2(1));
+    }
+
+    // Sample all covered texels (at most 2x2) and take conservative MIN (farthest depth in Reversed-Z)
+    float hzbMinZ = 1.0;
+    for (int y = minT.y; y <= maxT.y; ++y)
+    {
+        for (int x = minT.x; x <= maxT.x; ++x)
+        {
+            hzbMinZ = min(hzbMinZ, texelFetch(hzbTex, ivec2(x, y), mip).r);
+        }
+    }
+
+    return maxZ < hzbMinZ;
+}
+
+bool IsLocalBoxOccludedByHZB(vec3 localCenter, vec3 localExtent, mat4 model, mat4 vp,
+                             sampler2D hzbTex, vec2 hzbSize0, int maxMip)
+{
+    mat4 mvp = vp * model;
+    vec4 corners[8];
+    corners[0] = mvp * vec4(localCenter + vec3(-localExtent.x, -localExtent.y, -localExtent.z), 1.0);
+    corners[1] = mvp * vec4(localCenter + vec3( localExtent.x, -localExtent.y, -localExtent.z), 1.0);
+    corners[2] = mvp * vec4(localCenter + vec3(-localExtent.x,  localExtent.y, -localExtent.z), 1.0);
+    corners[3] = mvp * vec4(localCenter + vec3( localExtent.x,  localExtent.y, -localExtent.z), 1.0);
+    corners[4] = mvp * vec4(localCenter + vec3(-localExtent.x, -localExtent.y,  localExtent.z), 1.0);
+    corners[5] = mvp * vec4(localCenter + vec3( localExtent.x, -localExtent.y,  localExtent.z), 1.0);
+    corners[6] = mvp * vec4(localCenter + vec3(-localExtent.x,  localExtent.y,  localExtent.z), 1.0);
+    corners[7] = mvp * vec4(localCenter + vec3( localExtent.x,  localExtent.y,  localExtent.z), 1.0);
+    return IsProjectedCornersOccludedByHZB(corners, hzbTex, hzbSize0, maxMip);
+}
+
+bool IsSphereOccludedByHZB(vec3 worldCenter, float worldRadius, mat4 vp,
+                           sampler2D hzbTex, vec2 hzbSize0, int maxMip)
+{
+    vec3 r = vec3(worldRadius);
+    vec4 corners[8];
+    corners[0] = vp * vec4(worldCenter + vec3(-r.x, -r.y, -r.z), 1.0);
+    corners[1] = vp * vec4(worldCenter + vec3( r.x, -r.y, -r.z), 1.0);
+    corners[2] = vp * vec4(worldCenter + vec3(-r.x,  r.y, -r.z), 1.0);
+    corners[3] = vp * vec4(worldCenter + vec3( r.x,  r.y, -r.z), 1.0);
+    corners[4] = vp * vec4(worldCenter + vec3(-r.x, -r.y,  r.z), 1.0);
+    corners[5] = vp * vec4(worldCenter + vec3( r.x, -r.y,  r.z), 1.0);
+    corners[6] = vp * vec4(worldCenter + vec3(-r.x,  r.y,  r.z), 1.0);
+    corners[7] = vp * vec4(worldCenter + vec3( r.x,  r.y,  r.z), 1.0);
+    return IsProjectedCornersOccludedByHZB(corners, hzbTex, hzbSize0, maxMip);
+}
+
 // UE5 Nanite GetProjectedEdgeScales: returns vec2(minScale, maxScale) proportional to distance.
-// Smaller values mean closer to camera (larger projected error on screen).
 vec2 GetProjectedEdgeScales(vec4 sphereViewRel, vec3 viewForward, float zNear, bool isOrtho)
 {
     if (isOrtho)
@@ -183,7 +287,6 @@ vec2 GetProjectedEdgeScales(vec4 sphereViewRel, vec3 viewForward, float zNear, b
     float distSq = dot(center, center);
     if (distSq <= radius * radius)
     {
-        // Camera is inside bounding sphere -> force finest detail
         return vec2(0.0, 0.0);
     }
 

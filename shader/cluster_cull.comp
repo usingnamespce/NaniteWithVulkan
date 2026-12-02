@@ -11,6 +11,8 @@ layout(push_constant) uniform PushConstants
     uint flags;
     uint maxNodes;
     uint maxClusters;
+    uint hzbMaxMip;
+    uint pad0;
 } uPush;
 
 layout(set = 0, binding = 0, std140) uniform CullingViewUBO
@@ -43,25 +45,53 @@ layout(set = 0, binding = 5, std430) writeonly buffer VisibleClusterSSBO
     VisibleCluster clusters[];
 } uVisibleClusters;
 
-layout(set = 0, binding = 6, std430) buffer HWDrawArgsSSBO
+layout(set = 0, binding = 6, std430) buffer OutHWDrawArgsSSBO
 {
     uint vertexCount;
     uint instanceCount;
     uint firstVertex;
     uint firstInstance;
-} uHWDrawArgs;
+} uOutHWDrawArgs;
 
 layout(set = 0, binding = 7, std430) buffer CountersSSBO
 {
     CullingCounters counters;
 } uCounters;
 
-layout(set = 0, binding = 8, std430) buffer SWDispatchArgsSSBO
+layout(set = 0, binding = 8, std430) buffer OutSWDispatchArgsSSBO
 {
     uint groupX;
     uint groupY;
     uint groupZ;
-} uSWDispatchArgs;
+} uOutSWDispatchArgs;
+
+// HZB, Occluded Cluster Queue (Main->Post), and Main Pass base counts (for Post append)
+layout(set = 0, binding = 9) uniform sampler2D uHzbTex;
+
+layout(set = 0, binding = 10, std430) writeonly buffer OccludedClusterQueueSSBO
+{
+    CandidateCluster clusters[];
+} uOccludedClusterQueue;
+
+layout(set = 0, binding = 11, std430) buffer OccludedClusterStateSSBO
+{
+    QueueDispatchState state;
+} uOccludedClusterState;
+
+layout(set = 0, binding = 12, std430) readonly buffer MainHWDrawArgsSSBO
+{
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+} uMainHWDrawArgs;
+
+layout(set = 0, binding = 13, std430) readonly buffer MainSWDispatchArgsSSBO
+{
+    uint groupX;
+    uint groupY;
+    uint groupZ;
+} uMainSWDispatchArgs;
 
 ClusterInfo GetClusterInfo(uint pageIndex, uint clusterIndexInPage)
 {
@@ -108,6 +138,8 @@ void main()
     bool enableFrustum = (uPush.flags & CULL_FLAG_FRUSTUM) != 0u;
     bool enableLod = (uPush.flags & CULL_FLAG_LOD) != 0u;
     bool forceHW = (uPush.flags & CULL_FLAG_FORCE_HW) != 0u;
+    bool enableHzb = (uPush.flags & CULL_FLAG_HZB) != 0u;
+    bool isPostPass = (uPush.flags & CULL_FLAG_POST_PASS) != 0u;
 
     // 1. Cluster bounding sphere frustum culling
     if (enableFrustum)
@@ -133,7 +165,29 @@ void main()
         }
     }
 
-    // 3. HW vs SW split: small micro-polygon clusters that don't cross near plane go to Compute SW rasterizer
+    // 3. HZB Occlusion Culling
+    if (enableHzb)
+    {
+        mat4 hzbVP = isPostPass ? uCullingView.viewProj : uCullingView.prevViewProj;
+        if (IsSphereOccludedByHZB(centerWS, radiusWS, hzbVP,
+                                  uHzbTex, uCullingView.viewRect.xy, int(uPush.hzbMaxMip)))
+        {
+            if (!isPostPass)
+            {
+                uint pSlot = atomicAdd(uOccludedClusterState.state.count, 1u);
+                if (pSlot < uPush.maxClusters)
+                {
+                    uOccludedClusterQueue.clusters[pSlot] = cand;
+                    uint groups = (pSlot + 1u + 63u) / 64u;
+                    atomicMax(uOccludedClusterState.state.groupX, groups);
+                    atomicAdd(uCounters.counters.mainOccludedClusters, 1u);
+                }
+            }
+            return;
+        }
+    }
+
+    // 4. HW vs SW split (Post Pass appends right after Main Pass counts without overwriting)
     float zView = dot(uCullingView.viewForwardWS.xyz, sphereViewRel.xyz);
     float distSq = dot(sphereViewRel.xyz, sphereViewRel.xyz);
     bool crossesNear = (zView - radiusWS <= uCullingView.nearFar.x) || (distSq <= radiusWS * radiusWS);
@@ -141,41 +195,61 @@ void main()
     bool useSW = (!forceHW) && (!crossesNear) &&
                  (projectedEdgeScale >= abs(cluster.edgeLength) * maxScale * lodScaleHW);
 
+    uint mainHWBase = isPostPass ? uMainHWDrawArgs.instanceCount : 0u;
+    uint mainSWBase = isPostPass ? uMainSWDispatchArgs.groupX : 0u;
+
     if (useSW)
     {
-        uint swIdx = atomicAdd(uSWDispatchArgs.groupX, 1u);
-        if (swIdx < uPush.maxClusters)
+        uint localSwIdx = atomicAdd(uOutSWDispatchArgs.groupX, 1u);
+        uint globalSwIdx = mainSWBase + localSwIdx;
+        if (globalSwIdx < uPush.maxClusters)
         {
-            uint outIdx = uPush.maxClusters - 1u - swIdx;
+            uint outIdx = uPush.maxClusters - 1u - globalSwIdx;
             VisibleCluster vc;
             vc.instanceId = cand.instanceId;
             vc.pageIndex = cand.pageIndex;
             vc.clusterIndexInPage = cand.clusterIndexInPage;
             vc.flags = ((cand.mipLevel & 0xFFu) << 8) | CLUSTER_FLAG_SW;
             uVisibleClusters.clusters[outIdx] = vc;
-            atomicAdd(uCounters.counters.visibleClustersSW, 1u);
+            if (isPostPass)
+            {
+                atomicAdd(uCounters.counters.postVisibleClustersSW, 1u);
+            }
+            else
+            {
+                atomicAdd(uCounters.counters.visibleClustersSW, 1u);
+            }
         }
         else
         {
-            atomicMin(uSWDispatchArgs.groupX, uPush.maxClusters);
+            atomicMin(uOutSWDispatchArgs.groupX, uPush.maxClusters - mainSWBase);
         }
     }
     else
     {
-        uint hwIdx = atomicAdd(uHWDrawArgs.instanceCount, 1u);
-        if (hwIdx < uPush.maxClusters)
+        uint localHwIdx = atomicAdd(uOutHWDrawArgs.instanceCount, 1u);
+        uint globalHwIdx = mainHWBase + localHwIdx;
+        if (globalHwIdx < uPush.maxClusters)
         {
+            if (isPostPass)
+            {
+                uOutHWDrawArgs.firstInstance = mainHWBase;
+                atomicAdd(uCounters.counters.postVisibleClustersHW, 1u);
+            }
+            else
+            {
+                atomicAdd(uCounters.counters.visibleClustersHW, 1u);
+            }
             VisibleCluster vc;
             vc.instanceId = cand.instanceId;
             vc.pageIndex = cand.pageIndex;
             vc.clusterIndexInPage = cand.clusterIndexInPage;
-            vc.flags = (cand.mipLevel & 0xFFu) << 8; // bit 0 = 0 (HW)
-            uVisibleClusters.clusters[hwIdx] = vc;
-            atomicAdd(uCounters.counters.visibleClustersHW, 1u);
+            vc.flags = (cand.mipLevel & 0xFFu) << 8;
+            uVisibleClusters.clusters[globalHwIdx] = vc;
         }
         else
         {
-            atomicMin(uHWDrawArgs.instanceCount, uPush.maxClusters);
+            atomicMin(uOutHWDrawArgs.instanceCount, uPush.maxClusters - mainHWBase);
         }
     }
 }

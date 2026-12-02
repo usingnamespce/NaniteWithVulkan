@@ -5,6 +5,7 @@
 #include "rhi/PipelineHelper.h"
 
 #include <glm/gtc/matrix_transform.hpp>
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -29,6 +30,9 @@ void NaniteRenderer::Init(
 
     m_asset.LoadFromFiles("resource/mitsuba.bvh", "resource/mitsuba.nanitemesh");
     m_asset.UploadToGpu(ctx);
+
+    m_hzbSampler = rhi::GpuImage::CreateSampler(
+        ctx, VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_MIPMAP_MODE_NEAREST);
 
     CreateGpuDrivenBuffers();
     CreatePipelines();
@@ -66,6 +70,8 @@ void NaniteRenderer::Shutdown() {
     destroyPipeLayout(m_hwRasterPipelineLayout);
     destroyPipe(m_swRasterPipeline);
     destroyPipeLayout(m_swRasterPipelineLayout);
+    destroyPipe(m_hzbBuildPipeline);
+    destroyPipeLayout(m_hzbBuildPipelineLayout);
     destroyPipe(m_resolvePipeline);
     destroyPipeLayout(m_resolvePipelineLayout);
 
@@ -81,15 +87,27 @@ void NaniteRenderer::Shutdown() {
     destroySetLayout(m_clearSetLayout);
     destroySetLayout(m_hwRasterSetLayout);
     destroySetLayout(m_swRasterSetLayout);
+    destroySetLayout(m_hzbBuildSetLayout);
     destroySetLayout(m_resolveSetLayout);
 
+    if (m_hzbSampler != VK_NULL_HANDLE) {
+        vkDestroySampler(device, m_hzbSampler, nullptr);
+        m_hzbSampler = VK_NULL_HANDLE;
+    }
+    for (auto& h : m_hzbImages) h.Destroy();
     m_outputImage.Destroy();
     m_visBuffer64.Destroy();
     for (auto& rb : m_statsReadbackBuffers) rb.Destroy();
     m_cullingCountersBuffer.Destroy();
+    m_postSwDispatchIndirectBuffer.Destroy();
+    m_postHwDrawIndirectBuffer.Destroy();
     m_swDispatchIndirectBuffer.Destroy();
     m_hwDrawIndirectBuffer.Destroy();
     m_visibleClustersBuffer.Destroy();
+    m_postClusterStateBuffer.Destroy();
+    m_postCandidateClustersBuffer.Destroy();
+    for (auto& b : m_postNodeStateBuffers) b.Destroy();
+    for (auto& b : m_postNodeQueueBuffers) b.Destroy();
     m_clusterStateBuffer.Destroy();
     m_candidateClustersBuffer.Destroy();
     for (auto& b : m_nodeStateBuffers) b.Destroy();
@@ -119,6 +137,22 @@ void NaniteRenderer::CreateGpuDrivenBuffers() {
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             nullptr,
             sName.c_str());
+
+        const std::string pqName = "PostNodeQueue_" + std::to_string(i);
+        const std::string psName = "PostNodeQueueState_" + std::to_string(i);
+        m_postNodeQueueBuffers[i].InitDeviceLocal(
+            *m_ctx,
+            static_cast<VkDeviceSize>(kMaxQueuedNodes) * sizeof(NodeQueueItem),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            nullptr,
+            pqName.c_str());
+
+        m_postNodeStateBuffers[i].InitDeviceLocal(
+            *m_ctx,
+            sizeof(QueueDispatchState),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            nullptr,
+            psName.c_str());
     }
 
     m_candidateClustersBuffer.InitDeviceLocal(
@@ -134,6 +168,20 @@ void NaniteRenderer::CreateGpuDrivenBuffers() {
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
         nullptr,
         "ClusterDispatchState");
+
+    m_postCandidateClustersBuffer.InitDeviceLocal(
+        *m_ctx,
+        static_cast<VkDeviceSize>(kMaxCandidateClusters) * sizeof(CandidateCluster),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        nullptr,
+        "PostCandidateClusters");
+
+    m_postClusterStateBuffer.InitDeviceLocal(
+        *m_ctx,
+        sizeof(QueueDispatchState),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+        nullptr,
+        "PostClusterDispatchState");
 
     m_visibleClustersBuffer.InitDeviceLocal(
         *m_ctx,
@@ -155,6 +203,20 @@ void NaniteRenderer::CreateGpuDrivenBuffers() {
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
         nullptr,
         "SWDispatchIndirectArgs");
+
+    m_postHwDrawIndirectBuffer.InitDeviceLocal(
+        *m_ctx,
+        sizeof(DrawIndirectCommand),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+        nullptr,
+        "PostHWDrawIndirectArgs");
+
+    m_postSwDispatchIndirectBuffer.InitDeviceLocal(
+        *m_ctx,
+        sizeof(DispatchIndirectCommand),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+        nullptr,
+        "PostSWDispatchIndirectArgs");
 
     m_cullingCountersBuffer.InitDeviceLocal(
         *m_ctx,
@@ -180,14 +242,13 @@ void NaniteRenderer::CreatePipelines() {
     constexpr uint32_t kFrames = rhi::SwapChain::kMaxFramesInFlight;
 
     // 1. Descriptor set layouts
-    m_cullInitSetLayout = rhi::DescriptorLayoutBuilder()
-        .AddBinding(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
-        .AddBinding(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
-        .AddBinding(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
-        .AddBinding(3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
-        .AddBinding(4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
-        .AddBinding(5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
-        .Build(device);
+    {
+        rhi::DescriptorLayoutBuilder b;
+        for (uint32_t i = 0; i <= 10; ++i) {
+            b.AddBinding(i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT);
+        }
+        m_cullInitSetLayout = b.Build(device);
+    }
 
     m_instCullSetLayout = rhi::DescriptorLayoutBuilder()
         .AddBinding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
@@ -195,6 +256,9 @@ void NaniteRenderer::CreatePipelines() {
         .AddBinding(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
         .AddBinding(3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
         .AddBinding(4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
+        .AddBinding(5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_COMPUTE_BIT)
+        .AddBinding(6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
+        .AddBinding(7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
         .Build(device);
 
     m_bvhCullSetLayout = rhi::DescriptorLayoutBuilder()
@@ -208,6 +272,11 @@ void NaniteRenderer::CreatePipelines() {
         .AddBinding(7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
         .AddBinding(8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
         .AddBinding(9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
+        .AddBinding(10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_COMPUTE_BIT)
+        .AddBinding(11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
+        .AddBinding(12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
+        .AddBinding(13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
+        .AddBinding(14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
         .Build(device);
 
     m_clusterCullSetLayout = rhi::DescriptorLayoutBuilder()
@@ -220,6 +289,11 @@ void NaniteRenderer::CreatePipelines() {
         .AddBinding(6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
         .AddBinding(7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
         .AddBinding(8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
+        .AddBinding(9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_COMPUTE_BIT)
+        .AddBinding(10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
+        .AddBinding(11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
+        .AddBinding(12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
+        .AddBinding(13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
         .Build(device);
 
     m_clearSetLayout = rhi::DescriptorLayoutBuilder()
@@ -241,6 +315,13 @@ void NaniteRenderer::CreatePipelines() {
         .AddBinding(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
         .AddBinding(3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
         .AddBinding(4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
+        .AddBinding(5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
+        .Build(device);
+
+    m_hzbBuildSetLayout = rhi::DescriptorLayoutBuilder()
+        .AddBinding(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
+        .AddBinding(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_COMPUTE_BIT)
+        .AddBinding(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_COMPUTE_BIT)
         .Build(device);
 
     m_resolveSetLayout = rhi::DescriptorLayoutBuilder()
@@ -248,17 +329,19 @@ void NaniteRenderer::CreatePipelines() {
         .AddBinding(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
         .AddBinding(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_SHADER_STAGE_COMPUTE_BIT)
         .AddBinding(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_SHADER_STAGE_COMPUTE_BIT)
+        .AddBinding(4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_COMPUTE_BIT)
         .Build(device);
 
-    // 2. Descriptor pool
+    // 2. Descriptor pool (pre-allocated for all Main/Post/HZB ping-pong combinations -> 0 per-frame allocations)
     VkDescriptorPoolSize poolSizes[] = {
-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kFrames * 12u },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFrames * 56u + 10u },
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  kFrames * 2u }
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         64u },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         512u },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          96u },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64u }
     };
     VkDescriptorPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    poolInfo.maxSets = kFrames * 8u + 1u;
-    poolInfo.poolSizeCount = 3;
+    poolInfo.maxSets = 96u;
+    poolInfo.poolSizeCount = 4;
     poolInfo.pPoolSizes = poolSizes;
     if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &m_descriptorPool) != VK_SUCCESS) {
         throw std::runtime_error("NaniteRenderer: failed to create descriptor pool.");
@@ -278,14 +361,24 @@ void NaniteRenderer::CreatePipelines() {
 
     m_cullInitSet = allocOne(m_cullInitSetLayout);
     for (uint32_t i = 0; i < kFrames; ++i) {
-        m_instCullSets[i] = allocOne(m_instCullSetLayout);
-        m_bvhCullSets[i][0] = allocOne(m_bvhCullSetLayout);
-        m_bvhCullSets[i][1] = allocOne(m_bvhCullSetLayout);
-        m_clusterCullSets[i] = allocOne(m_clusterCullSetLayout);
+        for (uint32_t h = 0; h < 2; ++h) {
+            m_instCullSets[i][h] = allocOne(m_instCullSetLayout);
+            m_mainBvhCullSets[i][h][0] = allocOne(m_bvhCullSetLayout);
+            m_mainBvhCullSets[i][h][1] = allocOne(m_bvhCullSetLayout);
+            m_postBvhCullSets[i][h][0] = allocOne(m_bvhCullSetLayout);
+            m_postBvhCullSets[i][h][1] = allocOne(m_bvhCullSetLayout);
+            m_mainClusterCullSets[i][h] = allocOne(m_clusterCullSetLayout);
+            m_postClusterCullSets[i][h] = allocOne(m_clusterCullSetLayout);
+            m_resolveSets[i][h] = allocOne(m_resolveSetLayout);
+        }
         m_clearSets[i] = allocOne(m_clearSetLayout);
         m_hwRasterSets[i] = allocOne(m_hwRasterSetLayout);
         m_swRasterSets[i] = allocOne(m_swRasterSetLayout);
-        m_resolveSets[i] = allocOne(m_resolveSetLayout);
+    }
+    for (uint32_t h = 0; h < 2; ++h) {
+        for (uint32_t m = 0; m < kMaxHzbMips; ++m) {
+            m_hzbBuildSets[h][m] = allocOne(m_hzbBuildSetLayout);
+        }
     }
 
     // 3. Pipelines
@@ -315,7 +408,7 @@ void NaniteRenderer::CreatePipelines() {
     hwDesc.colorAttachmentFormats = {};
     hwDesc.depthAttachmentFormat = VK_FORMAT_UNDEFINED;
     hwDesc.cullMode = VK_CULL_MODE_BACK_BIT;
-    hwDesc.frontFace = VK_FRONT_FACE_CLOCKWISE; // mitsuba.nanitemesh is UE5-exported (CW outward)
+    hwDesc.frontFace = VK_FRONT_FACE_CLOCKWISE;
     hwDesc.depthTestEnable = false;
     hwDesc.depthWriteEnable = false;
     m_hwRasterPipeline = rhi::CreateGraphicsPipeline(device, hwDesc);
@@ -324,7 +417,12 @@ void NaniteRenderer::CreatePipelines() {
         device, { m_swRasterSetLayout }, sizeof(CullingPushConstants), VK_SHADER_STAGE_COMPUTE_BIT);
     m_swRasterPipeline = rhi::CreateComputePipeline(device, "shader/spv/sw_rasterize.comp.spv", m_swRasterPipelineLayout);
 
-    m_resolvePipelineLayout = rhi::CreatePipelineLayout(device, { m_resolveSetLayout });
+    m_hzbBuildPipelineLayout = rhi::CreatePipelineLayout(
+        device, { m_hzbBuildSetLayout }, sizeof(HzbBuildPushConstants), VK_SHADER_STAGE_COMPUTE_BIT);
+    m_hzbBuildPipeline = rhi::CreateComputePipeline(device, "shader/spv/hzb_build.comp.spv", m_hzbBuildPipelineLayout);
+
+    m_resolvePipelineLayout = rhi::CreatePipelineLayout(
+        device, { m_resolveSetLayout }, sizeof(ResolvePushConstants), VK_SHADER_STAGE_COMPUTE_BIT);
     m_resolvePipeline = rhi::CreateComputePipeline(device, "shader/spv/visbuffer_resolve.comp.spv", m_resolvePipelineLayout);
 }
 
@@ -346,6 +444,35 @@ void NaniteRenderer::CreateResolutionResources(uint32_t width, uint32_t height) 
     imgDesc.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     imgDesc.debugName = "NaniteOutputImage";
     m_outputImage.Init2D(*m_ctx, imgDesc);
+
+    m_hzbMipCount = std::min(rhi::GpuImage::CalcMipLevels(width, height), kMaxHzbMips);
+    for (uint32_t h = 0; h < 2; ++h) {
+        const std::string name = "HZB_" + std::to_string(h);
+        rhi::GpuImageDesc hzbDesc{};
+        hzbDesc.width = width;
+        hzbDesc.height = height;
+        hzbDesc.mipLevels = m_hzbMipCount;
+        hzbDesc.format = VK_FORMAT_R32_SFLOAT;
+        hzbDesc.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        hzbDesc.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        hzbDesc.debugName = name.c_str();
+        m_hzbImages[h].Init2D(*m_ctx, hzbDesc);
+    }
+
+    // Initialize both HZB pyramids into SHADER_READ_ONLY_OPTIMAL so Frame 0 bindings are layout-valid
+    m_ctx->ImmediateSubmit([&](VkCommandBuffer cmd) {
+        for (uint32_t h = 0; h < 2; ++h) {
+            rhi::CmdImageBarrier(
+                cmd, m_hzbImages[h].Handle(),
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                0, m_hzbMipCount);
+        }
+    });
+
+    m_hzbHistoryValid = false;
+    m_hzbHistoryIndex = 0;
 }
 
 void NaniteRenderer::OnResize(uint32_t width, uint32_t height) {
@@ -399,15 +526,17 @@ void NaniteRenderer::RebuildScene(int gridDim) {
     m_stats = RendererStats{};
     m_stats.totalInstances = static_cast<uint32_t>(instances.size());
     m_slotHasStats.fill(false);
+    m_hzbHistoryValid = false;
 
     UpdateDescriptors();
 
     std::cout << "[NaniteRenderer] Scene rebuilt: " << gridDim << "x" << gridDim
-              << " instances (" << m_stats.totalInstances << "), maxBvhDepth=" << m_asset.MaxBvhDepth() << "\n";
+              << " instances (" << m_stats.totalInstances << "), maxBvhDepth=" << m_asset.MaxBvhDepth()
+              << ", hzbMips=" << m_hzbMipCount << "\n";
 }
 
 void NaniteRenderer::UpdateDescriptors() {
-    if (!m_visBuffer64.IsValid() || !m_instanceBuffer.IsValid()) {
+    if (!m_visBuffer64.IsValid() || !m_instanceBuffer.IsValid() || !m_hzbImages[0].IsValid()) {
         return;
     }
 
@@ -420,44 +549,125 @@ void NaniteRenderer::UpdateDescriptors() {
         .WriteBuffer(3, m_hwDrawIndirectBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
         .WriteBuffer(4, m_cullingCountersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
         .WriteBuffer(5, m_swDispatchIndirectBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        .WriteBuffer(6, m_postNodeStateBuffers[0].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        .WriteBuffer(7, m_postNodeStateBuffers[1].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        .WriteBuffer(8, m_postClusterStateBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        .WriteBuffer(9, m_postHwDrawIndirectBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        .WriteBuffer(10, m_postSwDispatchIndirectBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
         .UpdateSet(device, m_cullInitSet);
 
-    for (uint32_t i = 0; i < rhi::SwapChain::kMaxFramesInFlight; ++i) {
-        rhi::DescriptorWriter()
-            .WriteBuffer(0, (*m_cullingViewUbos)[i].Handle(), sizeof(ViewConstants), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
-            .WriteBuffer(1, m_instanceBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-            .WriteBuffer(2, m_nodeQueueBuffers[0].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-            .WriteBuffer(3, m_nodeStateBuffers[0].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-            .WriteBuffer(4, m_cullingCountersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-            .UpdateSet(device, m_instCullSets[i]);
+    for (uint32_t h = 0; h < 2; ++h) {
+        for (uint32_t m = 0; m < m_hzbMipCount; ++m) {
+            VkImageView srcView = (m == 0) ? m_hzbImages[h].MipView(0) : m_hzbImages[h].MipView(m - 1);
+            VkImageView dstView = m_hzbImages[h].MipView(m);
+            rhi::DescriptorWriter()
+                .WriteBuffer(0, m_visBuffer64.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteImage(1, srcView, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                .WriteImage(2, dstView, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                .UpdateSet(device, m_hzbBuildSets[h][m]);
+        }
+    }
 
-        for (uint32_t ping = 0; ping < 2; ++ping) {
-            const uint32_t pong = ping ^ 1u;
+    for (uint32_t i = 0; i < rhi::SwapChain::kMaxFramesInFlight; ++i) {
+        for (uint32_t h = 0; h < 2; ++h) {
             rhi::DescriptorWriter()
                 .WriteBuffer(0, (*m_cullingViewUbos)[i].Handle(), sizeof(ViewConstants), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
                 .WriteBuffer(1, m_instanceBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-                .WriteBuffer(2, m_asset.HierarchyBuffer().Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-                .WriteBuffer(3, m_nodeQueueBuffers[ping].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-                .WriteBuffer(4, m_nodeStateBuffers[ping].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-                .WriteBuffer(5, m_nodeQueueBuffers[pong].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-                .WriteBuffer(6, m_nodeStateBuffers[pong].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-                .WriteBuffer(7, m_candidateClustersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-                .WriteBuffer(8, m_clusterStateBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-                .WriteBuffer(9, m_cullingCountersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-                .UpdateSet(device, m_bvhCullSets[i][ping]);
-        }
+                .WriteBuffer(2, m_nodeQueueBuffers[0].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(3, m_nodeStateBuffers[0].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(4, m_cullingCountersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteImage(5, m_hzbImages[h].View(), m_hzbSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                .WriteBuffer(6, m_postNodeQueueBuffers[0].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(7, m_postNodeStateBuffers[0].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .UpdateSet(device, m_instCullSets[i][h]);
 
-        rhi::DescriptorWriter()
-            .WriteBuffer(0, (*m_cullingViewUbos)[i].Handle(), sizeof(ViewConstants), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
-            .WriteBuffer(1, m_instanceBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-            .WriteBuffer(2, m_asset.ClusterPageBuffer().Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-            .WriteBuffer(3, m_candidateClustersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-            .WriteBuffer(4, m_clusterStateBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-            .WriteBuffer(5, m_visibleClustersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-            .WriteBuffer(6, m_hwDrawIndirectBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-            .WriteBuffer(7, m_cullingCountersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-            .WriteBuffer(8, m_swDispatchIndirectBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-            .UpdateSet(device, m_clusterCullSets[i]);
+            for (uint32_t ping = 0; ping < 2; ++ping) {
+                const uint32_t pong = ping ^ 1u;
+                // Main BVH Cull: reads PrevHZB (h), writes occluded items into Post queues
+                rhi::DescriptorWriter()
+                    .WriteBuffer(0, (*m_cullingViewUbos)[i].Handle(), sizeof(ViewConstants), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                    .WriteBuffer(1, m_instanceBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(2, m_asset.HierarchyBuffer().Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(3, m_nodeQueueBuffers[ping].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(4, m_nodeStateBuffers[ping].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(5, m_nodeQueueBuffers[pong].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(6, m_nodeStateBuffers[pong].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(7, m_candidateClustersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(8, m_clusterStateBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(9, m_cullingCountersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteImage(10, m_hzbImages[h].View(), m_hzbSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                    .WriteBuffer(11, m_postNodeQueueBuffers[0].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(12, m_postNodeStateBuffers[0].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(13, m_postCandidateClustersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(14, m_postClusterStateBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .UpdateSet(device, m_mainBvhCullSets[i][h][ping]);
+
+                // Post BVH Cull: reads CurrHZB (h), ping-pongs Post queues, expands into PostCandidateClusters
+                rhi::DescriptorWriter()
+                    .WriteBuffer(0, (*m_cullingViewUbos)[i].Handle(), sizeof(ViewConstants), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                    .WriteBuffer(1, m_instanceBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(2, m_asset.HierarchyBuffer().Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(3, m_postNodeQueueBuffers[ping].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(4, m_postNodeStateBuffers[ping].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(5, m_postNodeQueueBuffers[pong].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(6, m_postNodeStateBuffers[pong].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(7, m_postCandidateClustersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(8, m_postClusterStateBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(9, m_cullingCountersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteImage(10, m_hzbImages[h].View(), m_hzbSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                    // Unused in Post Pass (bound to valid buffers for descriptor validity)
+                    .WriteBuffer(11, m_nodeQueueBuffers[0].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(12, m_nodeStateBuffers[0].Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(13, m_candidateClustersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .WriteBuffer(14, m_clusterStateBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                    .UpdateSet(device, m_postBvhCullSets[i][h][ping]);
+            }
+
+            // Main Cluster Cull
+            rhi::DescriptorWriter()
+                .WriteBuffer(0, (*m_cullingViewUbos)[i].Handle(), sizeof(ViewConstants), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                .WriteBuffer(1, m_instanceBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(2, m_asset.ClusterPageBuffer().Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(3, m_candidateClustersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(4, m_clusterStateBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(5, m_visibleClustersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(6, m_hwDrawIndirectBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(7, m_cullingCountersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(8, m_swDispatchIndirectBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteImage(9, m_hzbImages[h].View(), m_hzbSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                .WriteBuffer(10, m_postCandidateClustersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(11, m_postClusterStateBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(12, m_hwDrawIndirectBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(13, m_swDispatchIndirectBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .UpdateSet(device, m_mainClusterCullSets[i][h]);
+
+            // Post Cluster Cull
+            rhi::DescriptorWriter()
+                .WriteBuffer(0, (*m_cullingViewUbos)[i].Handle(), sizeof(ViewConstants), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                .WriteBuffer(1, m_instanceBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(2, m_asset.ClusterPageBuffer().Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(3, m_postCandidateClustersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(4, m_postClusterStateBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(5, m_visibleClustersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(6, m_postHwDrawIndirectBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(7, m_cullingCountersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(8, m_postSwDispatchIndirectBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteImage(9, m_hzbImages[h].View(), m_hzbSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                .WriteBuffer(10, m_candidateClustersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(11, m_clusterStateBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(12, m_hwDrawIndirectBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(13, m_swDispatchIndirectBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .UpdateSet(device, m_postClusterCullSets[i][h]);
+
+            // VisBuffer Resolve (binds CurrHZB for HZB mip preview)
+            rhi::DescriptorWriter()
+                .WriteBuffer(0, (*m_renderViewUbos)[i].Handle(), sizeof(ViewConstants), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                .WriteBuffer(1, m_visBuffer64.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteBuffer(2, m_visibleClustersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                .WriteImage(3, m_outputImage.View(), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                .WriteImage(4, m_hzbImages[h].View(), m_hzbSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                .UpdateSet(device, m_resolveSets[i][h]);
+        }
 
         rhi::DescriptorWriter()
             .WriteBuffer(0, (*m_renderViewUbos)[i].Handle(), sizeof(ViewConstants), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
@@ -478,15 +688,67 @@ void NaniteRenderer::UpdateDescriptors() {
             .WriteBuffer(2, m_asset.ClusterPageBuffer().Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
             .WriteBuffer(3, m_visibleClustersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
             .WriteBuffer(4, m_visBuffer64.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+            .WriteBuffer(5, m_swDispatchIndirectBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
             .UpdateSet(device, m_swRasterSets[i]);
-
-        rhi::DescriptorWriter()
-            .WriteBuffer(0, (*m_renderViewUbos)[i].Handle(), sizeof(ViewConstants), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
-            .WriteBuffer(1, m_visBuffer64.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-            .WriteBuffer(2, m_visibleClustersBuffer.Handle(), VK_WHOLE_SIZE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
-            .WriteImage(3, m_outputImage.View(), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
-            .UpdateSet(device, m_resolveSets[i]);
     }
+}
+
+void NaniteRenderer::RecordBuildHzb(VkCommandBuffer cmd, uint32_t hzbIdx, VkExtent2D extent, const char* label) {
+    SCOPED_GPU_EVENT(*m_ctx, cmd, label);
+
+    VkImage hzbImage = m_hzbImages[hzbIdx].Handle();
+
+    // Transition all mip levels from SHADER_READ_ONLY_OPTIMAL -> GENERAL for compute writes
+    rhi::CmdImageBarrier(
+        cmd, hzbImage,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        0, m_hzbMipCount);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_hzbBuildPipeline);
+
+    uint32_t srcW = extent.width;
+    uint32_t srcH = extent.height;
+
+    for (uint32_t mip = 0; mip < m_hzbMipCount; ++mip) {
+        const uint32_t dstW = (mip == 0) ? extent.width : std::max(1u, srcW >> 1);
+        const uint32_t dstH = (mip == 0) ? extent.height : std::max(1u, srcH >> 1);
+
+        HzbBuildPushConstants hzbPush{};
+        hzbPush.mode = (mip == 0) ? 0 : 1;
+        hzbPush.dstWidth = static_cast<int32_t>(dstW);
+        hzbPush.dstHeight = static_cast<int32_t>(dstH);
+        hzbPush.srcWidth = static_cast<int32_t>(srcW);
+        hzbPush.srcHeight = static_cast<int32_t>(srcH);
+
+        vkCmdBindDescriptorSets(
+            cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_hzbBuildPipelineLayout,
+            0, 1, &m_hzbBuildSets[hzbIdx][mip], 0, nullptr);
+        vkCmdPushConstants(cmd, m_hzbBuildPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(HzbBuildPushConstants), &hzbPush);
+        vkCmdDispatch(cmd, (dstW + 7u) / 8u, (dstH + 7u) / 8u, 1);
+
+        // Sync mip write -> next mip storage read
+        if (mip + 1 < m_hzbMipCount) {
+            rhi::CmdImageBarrier(
+                cmd, hzbImage,
+                VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                mip, 1);
+        }
+
+        srcW = dstW;
+        srcH = dstH;
+    }
+
+    // Transition entire pyramid GENERAL -> SHADER_READ_ONLY_OPTIMAL for sampling
+    rhi::CmdImageBarrier(
+        cmd, hzbImage,
+        VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+        0, m_hzbMipCount);
 }
 
 void NaniteRenderer::ReadbackStats(uint32_t frameSlot) {
@@ -501,6 +763,11 @@ void NaniteRenderer::ReadbackStats(uint32_t frameSlot) {
     m_stats.visibleClustersSW = counters->visibleClustersSW;
     m_stats.frustumCulledNodes = counters->frustumCulledNodes;
     m_stats.lodCulledNodes = counters->lodCulledNodes;
+    m_stats.mainOccludedInstances = counters->mainOccludedInstances;
+    m_stats.mainOccludedNodes = counters->mainOccludedNodes;
+    m_stats.mainOccludedClusters = counters->mainOccludedClusters;
+    m_stats.postVisibleClustersHW = counters->postVisibleClustersHW;
+    m_stats.postVisibleClustersSW = counters->postVisibleClustersSW;
 }
 
 void NaniteRenderer::RecordFrame(
@@ -510,16 +777,24 @@ void NaniteRenderer::RecordFrame(
     const CullingConfig& config) {
     const uint32_t groupX = (extent.width + 7u) / 8u;
     const uint32_t groupY = (extent.height + 7u) / 8u;
+    const uint32_t maxDepth = m_asset.MaxBvhDepth();
 
-    CullingPushConstants push{};
-    push.instanceCount = m_stats.totalInstances;
-    push.flags = (config.enableFrustumCulling ? 1u : 0u) |
-                 (config.enableLodCulling ? 2u : 0u) |
-                 (config.forceAllHW ? 4u : 0u);
-    push.maxNodes = kMaxQueuedNodes;
-    push.maxClusters = kMaxCandidateClusters;
+    const uint32_t currHzbIdx = m_hzbHistoryIndex;
+    const uint32_t prevHzbIdx = currHzbIdx ^ 1u;
+    const bool useHzbMain = config.enableHzbOcclusion && m_hzbHistoryValid;
+    const bool runPostPass = useHzbMain && !config.isCullingFrozen;
 
-    // 1. Reset culling queues, indirect args, counters, and clear VisBuffer64
+    CullingPushConstants mainPush{};
+    mainPush.instanceCount = m_stats.totalInstances;
+    mainPush.flags = (config.enableFrustumCulling ? 1u : 0u) |
+                     (config.enableLodCulling ? 2u : 0u) |
+                     (config.forceAllHW ? 4u : 0u) |
+                     (useHzbMain ? 8u : 0u);
+    mainPush.maxNodes = kMaxQueuedNodes;
+    mainPush.maxClusters = kMaxCandidateClusters;
+    mainPush.hzbMaxMip = (m_hzbMipCount > 0) ? (m_hzbMipCount - 1u) : 0u;
+
+    // 1. Reset Main & Post queues, indirect args, counters, and clear VisBuffer64
     {
         SCOPED_GPU_EVENT(*m_ctx, cmd, "InitAndClear");
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_cullInitPipeline);
@@ -535,103 +810,258 @@ void NaniteRenderer::RecordFrame(
         rhi::CmdComputeWriteToComputeReadWrite(cmd, m_clusterStateBuffer.Handle());
         rhi::CmdComputeWriteToComputeReadWrite(cmd, m_hwDrawIndirectBuffer.Handle());
         rhi::CmdComputeWriteToComputeReadWrite(cmd, m_swDispatchIndirectBuffer.Handle());
+        rhi::CmdComputeWriteToComputeReadWrite(cmd, m_postNodeStateBuffers[0].Handle());
+        rhi::CmdComputeWriteToComputeReadWrite(cmd, m_postNodeStateBuffers[1].Handle());
+        rhi::CmdComputeWriteToComputeReadWrite(cmd, m_postClusterStateBuffer.Handle());
+        rhi::CmdComputeWriteToComputeReadWrite(cmd, m_postHwDrawIndirectBuffer.Handle());
+        rhi::CmdComputeWriteToComputeReadWrite(cmd, m_postSwDispatchIndirectBuffer.Handle());
         rhi::CmdComputeWriteToComputeReadWrite(cmd, m_cullingCountersBuffer.Handle());
         rhi::CmdComputeWriteToGraphicsReadWrite(cmd, m_visBuffer64.Handle());
     }
 
-    // 2. Parallel Instance Culling -> seeds NodeQueue[0]
+    // 2. Main Pass: Instance Cull -> BVH Traversal -> Cluster Cull (against PrevHZB)
     {
-        SCOPED_GPU_EVENT(*m_ctx, cmd, "InstanceCull");
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_instCullPipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_instCullPipelineLayout, 0, 1, &m_instCullSets[frameSlot], 0, nullptr);
-        vkCmdPushConstants(cmd, m_instCullPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CullingPushConstants), &push);
-        const uint32_t instGroups = (m_stats.totalInstances + 63u) / 64u;
-        if (instGroups > 0) {
-            vkCmdDispatch(cmd, instGroups, 1, 1);
+        SCOPED_GPU_EVENT(*m_ctx, cmd, "MainPass_Cull");
+        {
+            SCOPED_GPU_EVENT(*m_ctx, cmd, "InstanceCull");
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_instCullPipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_instCullPipelineLayout, 0, 1, &m_instCullSets[frameSlot][prevHzbIdx], 0, nullptr);
+            vkCmdPushConstants(cmd, m_instCullPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CullingPushConstants), &mainPush);
+            const uint32_t instGroups = (m_stats.totalInstances + 63u) / 64u;
+            if (instGroups > 0) {
+                vkCmdDispatch(cmd, instGroups, 1, 1);
+            }
+
+            rhi::CmdComputeWriteToComputeReadWrite(cmd, m_nodeQueueBuffers[0].Handle());
+            rhi::CmdBufferBarrier(
+                cmd, m_nodeStateBuffers[0].Handle(),
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+            rhi::CmdComputeWriteToComputeReadWrite(cmd, m_postNodeQueueBuffers[0].Handle());
+            rhi::CmdComputeWriteToComputeReadWrite(cmd, m_postNodeStateBuffers[0].Handle());
+            rhi::CmdComputeWriteToComputeReadWrite(cmd, m_cullingCountersBuffer.Handle());
         }
 
-        rhi::CmdComputeWriteToComputeReadWrite(cmd, m_nodeQueueBuffers[0].Handle());
-        rhi::CmdBufferBarrier(
-            cmd, m_nodeStateBuffers[0].Handle(),
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-        rhi::CmdComputeWriteToComputeReadWrite(cmd, m_cullingCountersBuffer.Handle());
-    }
+        {
+            SCOPED_GPU_EVENT(*m_ctx, cmd, "MainBvhTraversal");
+            for (uint32_t level = 0; level <= maxDepth; ++level) {
+                const uint32_t ping = level & 1u;
+                const uint32_t pong = ping ^ 1u;
 
-    // 3. Multi-Pass Indirect Dispatch BVH Traversal (dynamic depth, ping-pong node queues)
-    {
-        SCOPED_GPU_EVENT(*m_ctx, cmd, "BvhTraversal");
-        const uint32_t maxDepth = m_asset.MaxBvhDepth();
-        for (uint32_t level = 0; level <= maxDepth; ++level) {
-            const uint32_t ping = level & 1u;
-            const uint32_t pong = ping ^ 1u;
+                if (level > 0) {
+                    rhi::CmdBufferBarrier(
+                        cmd, m_nodeStateBuffers[pong].Handle(),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                    vkCmdFillBuffer(cmd, m_nodeStateBuffers[pong].Handle(), 0, sizeof(uint32_t), 0u);
+                    vkCmdFillBuffer(cmd, m_nodeStateBuffers[pong].Handle(), 12, sizeof(uint32_t), 0u);
+                    rhi::CmdBufferBarrier(
+                        cmd, m_nodeStateBuffers[pong].Handle(),
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+                }
 
-            // Clear pong's groupX (offset 0) & count (offset 12) while keeping groupY=1, groupZ=1
-            if (level > 0) {
-                rhi::CmdBufferBarrier(
-                    cmd, m_nodeStateBuffers[pong].Handle(),
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
-                    VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
-                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_bvhCullPipeline);
+                vkCmdBindDescriptorSets(
+                    cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_bvhCullPipelineLayout,
+                    0, 1, &m_mainBvhCullSets[frameSlot][prevHzbIdx][ping], 0, nullptr);
+                vkCmdPushConstants(cmd, m_bvhCullPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CullingPushConstants), &mainPush);
+                vkCmdDispatchIndirect(cmd, m_nodeStateBuffers[ping].Handle(), 0);
 
-                vkCmdFillBuffer(cmd, m_nodeStateBuffers[pong].Handle(), 0, sizeof(uint32_t), 0u);
-                vkCmdFillBuffer(cmd, m_nodeStateBuffers[pong].Handle(), 12, sizeof(uint32_t), 0u);
-
-                rhi::CmdBufferBarrier(
-                    cmd, m_nodeStateBuffers[pong].Handle(),
-                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                    VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+                if (level < maxDepth) {
+                    rhi::CmdComputeWriteToComputeReadWrite(cmd, m_nodeQueueBuffers[pong].Handle());
+                    rhi::CmdBufferBarrier(
+                        cmd, m_nodeStateBuffers[pong].Handle(),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+                }
+                rhi::CmdComputeWriteToComputeReadWrite(cmd, m_candidateClustersBuffer.Handle());
+                rhi::CmdComputeWriteToComputeReadWrite(cmd, m_clusterStateBuffer.Handle());
+                rhi::CmdComputeWriteToComputeReadWrite(cmd, m_postNodeQueueBuffers[0].Handle());
+                rhi::CmdComputeWriteToComputeReadWrite(cmd, m_postNodeStateBuffers[0].Handle());
+                rhi::CmdComputeWriteToComputeReadWrite(cmd, m_postCandidateClustersBuffer.Handle());
+                rhi::CmdComputeWriteToComputeReadWrite(cmd, m_postClusterStateBuffer.Handle());
+                rhi::CmdComputeWriteToComputeReadWrite(cmd, m_cullingCountersBuffer.Handle());
             }
+        }
 
-            const std::string evName = "BvhNodeCull_L" + std::to_string(level);
-            SCOPED_GPU_EVENT(*m_ctx, cmd, evName.c_str());
+        {
+            SCOPED_GPU_EVENT(*m_ctx, cmd, "MainClusterCull");
+            rhi::CmdBufferBarrier(
+                cmd, m_clusterStateBuffer.Handle(),
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
 
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_bvhCullPipeline);
-            vkCmdBindDescriptorSets(
-                cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_bvhCullPipelineLayout,
-                0, 1, &m_bvhCullSets[frameSlot][ping], 0, nullptr);
-            vkCmdPushConstants(cmd, m_bvhCullPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CullingPushConstants), &push);
-            vkCmdDispatchIndirect(cmd, m_nodeStateBuffers[ping].Handle(), 0);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_clusterCullPipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_clusterCullPipelineLayout, 0, 1, &m_mainClusterCullSets[frameSlot][prevHzbIdx], 0, nullptr);
+            vkCmdPushConstants(cmd, m_clusterCullPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CullingPushConstants), &mainPush);
+            vkCmdDispatchIndirect(cmd, m_clusterStateBuffer.Handle(), 0);
 
-            if (level < maxDepth) {
-                rhi::CmdComputeWriteToComputeReadWrite(cmd, m_nodeQueueBuffers[pong].Handle());
-                rhi::CmdBufferBarrier(
-                    cmd, m_nodeStateBuffers[pong].Handle(),
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                    VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-            }
-            rhi::CmdComputeWriteToComputeReadWrite(cmd, m_candidateClustersBuffer.Handle());
-            rhi::CmdComputeWriteToComputeReadWrite(cmd, m_clusterStateBuffer.Handle());
+            rhi::CmdBufferBarrier(
+                cmd, m_visibleClustersBuffer.Handle(),
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            rhi::CmdBufferBarrier(
+                cmd, m_hwDrawIndirectBuffer.Handle(),
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+            rhi::CmdBufferBarrier(
+                cmd, m_swDispatchIndirectBuffer.Handle(),
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+            rhi::CmdComputeWriteToComputeReadWrite(cmd, m_postCandidateClustersBuffer.Handle());
+            rhi::CmdComputeWriteToComputeReadWrite(cmd, m_postClusterStateBuffer.Handle());
             rhi::CmdComputeWriteToComputeReadWrite(cmd, m_cullingCountersBuffer.Handle());
         }
     }
 
-    // 4. Parallel Cluster Culling (frustum sphere + exact LOD termination)
+    // Helper lambda to run HW + SW Rasterize
+    auto recordRasterize = [&](VkBuffer hwArgs, VkBuffer swArgs, const CullingPushConstants& rasterPush, const char* label) {
+        SCOPED_GPU_EVENT(*m_ctx, cmd, label);
+        {
+            SCOPED_GPU_EVENT(*m_ctx, cmd, "HWRasterize");
+            VkRenderingInfo renderInfo{ VK_STRUCTURE_TYPE_RENDERING_INFO };
+            renderInfo.renderArea = { { 0, 0 }, extent };
+            renderInfo.layerCount = 1;
+            renderInfo.colorAttachmentCount = 0;
+            renderInfo.pColorAttachments = nullptr;
+
+            vkCmdBeginRendering(cmd, &renderInfo);
+
+            VkViewport viewport{ 0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f };
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            VkRect2D scissor{ { 0, 0 }, extent };
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_hwRasterPipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_hwRasterPipelineLayout, 0, 1, &m_hwRasterSets[frameSlot], 0, nullptr);
+            vkCmdDrawIndirect(cmd, hwArgs, 0, 1, sizeof(DrawIndirectCommand));
+
+            vkCmdEndRendering(cmd);
+
+            rhi::CmdBufferBarrier(
+                cmd, m_visBuffer64.Handle(),
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        }
+        {
+            SCOPED_GPU_EVENT(*m_ctx, cmd, "SWRasterize");
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_swRasterPipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_swRasterPipelineLayout, 0, 1, &m_swRasterSets[frameSlot], 0, nullptr);
+            vkCmdPushConstants(cmd, m_swRasterPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CullingPushConstants), &rasterPush);
+            vkCmdDispatchIndirect(cmd, swArgs, 0);
+
+            rhi::CmdBufferBarrier(
+                cmd, m_visBuffer64.Handle(),
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        }
+    };
+
+    // 3. Main Pass Rasterize (HW + SW -> VisBuffer64)
+    recordRasterize(m_hwDrawIndirectBuffer.Handle(), m_swDispatchIndirectBuffer.Handle(), mainPush, "MainPass_Rasterize");
+
+    // 4. Build Main HZB & Run Post Pass (skipped when culling is frozen to preserve frozen HZB)
+    if (!config.isCullingFrozen) {
+        RecordBuildHzb(cmd, currHzbIdx, extent, "BuildMainHZB");
+
+        if (runPostPass) {
+            CullingPushConstants postPush = mainPush;
+            postPush.flags |= 16u; // CULL_FLAG_POST_PASS
+
+            {
+                SCOPED_GPU_EVENT(*m_ctx, cmd, "PostPass_Cull");
+                {
+                    SCOPED_GPU_EVENT(*m_ctx, cmd, "PostBvhTraversal");
+                    rhi::CmdBufferBarrier(
+                        cmd, m_postNodeStateBuffers[0].Handle(),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+
+                    for (uint32_t level = 0; level <= maxDepth; ++level) {
+                        const uint32_t ping = level & 1u;
+                        const uint32_t pong = ping ^ 1u;
+
+                        if (level > 0) {
+                            rhi::CmdBufferBarrier(
+                                cmd, m_postNodeStateBuffers[pong].Handle(),
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+                                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                            vkCmdFillBuffer(cmd, m_postNodeStateBuffers[pong].Handle(), 0, sizeof(uint32_t), 0u);
+                            vkCmdFillBuffer(cmd, m_postNodeStateBuffers[pong].Handle(), 12, sizeof(uint32_t), 0u);
+                            rhi::CmdBufferBarrier(
+                                cmd, m_postNodeStateBuffers[pong].Handle(),
+                                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+                        }
+
+                        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_bvhCullPipeline);
+                        vkCmdBindDescriptorSets(
+                            cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_bvhCullPipelineLayout,
+                            0, 1, &m_postBvhCullSets[frameSlot][currHzbIdx][ping], 0, nullptr);
+                        vkCmdPushConstants(cmd, m_bvhCullPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CullingPushConstants), &postPush);
+                        vkCmdDispatchIndirect(cmd, m_postNodeStateBuffers[ping].Handle(), 0);
+
+                        if (level < maxDepth) {
+                            rhi::CmdComputeWriteToComputeReadWrite(cmd, m_postNodeQueueBuffers[pong].Handle());
+                            rhi::CmdBufferBarrier(
+                                cmd, m_postNodeStateBuffers[pong].Handle(),
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+                        }
+                        rhi::CmdComputeWriteToComputeReadWrite(cmd, m_postCandidateClustersBuffer.Handle());
+                        rhi::CmdComputeWriteToComputeReadWrite(cmd, m_postClusterStateBuffer.Handle());
+                        rhi::CmdComputeWriteToComputeReadWrite(cmd, m_cullingCountersBuffer.Handle());
+                    }
+                }
+
+                {
+                    SCOPED_GPU_EVENT(*m_ctx, cmd, "PostClusterCull");
+                    rhi::CmdBufferBarrier(
+                        cmd, m_postClusterStateBuffer.Handle(),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_clusterCullPipeline);
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_clusterCullPipelineLayout, 0, 1, &m_postClusterCullSets[frameSlot][currHzbIdx], 0, nullptr);
+                    vkCmdPushConstants(cmd, m_clusterCullPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CullingPushConstants), &postPush);
+                    vkCmdDispatchIndirect(cmd, m_postClusterStateBuffer.Handle(), 0);
+
+                    rhi::CmdBufferBarrier(
+                        cmd, m_visibleClustersBuffer.Handle(),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+                    rhi::CmdComputeWriteToIndirectRead(cmd, m_postHwDrawIndirectBuffer.Handle());
+                    rhi::CmdComputeWriteToIndirectRead(cmd, m_postSwDispatchIndirectBuffer.Handle());
+                }
+            }
+
+            // 5. Post Pass Rasterize (appends newly disoccluded clusters into same VisBuffer64)
+            recordRasterize(m_postHwDrawIndirectBuffer.Handle(), m_postSwDispatchIndirectBuffer.Handle(), postPush, "PostPass_Rasterize");
+
+            // 6. Build Final HZB from complete Main + Post VisBuffer64
+            RecordBuildHzb(cmd, currHzbIdx, extent, "BuildFinalHZB");
+        }
+    }
+
+    // 7. Zero-stall copy of final GPU counters to host-visible readback buffer
     {
-        SCOPED_GPU_EVENT(*m_ctx, cmd, "ClusterCull");
-        rhi::CmdBufferBarrier(
-            cmd, m_clusterStateBuffer.Handle(),
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_clusterCullPipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_clusterCullPipelineLayout, 0, 1, &m_clusterCullSets[frameSlot], 0, nullptr);
-        vkCmdPushConstants(cmd, m_clusterCullPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CullingPushConstants), &push);
-        vkCmdDispatchIndirect(cmd, m_clusterStateBuffer.Handle(), 0);
-
-        rhi::CmdBufferBarrier(
-            cmd, m_visibleClustersBuffer.Handle(),
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-        rhi::CmdComputeWriteToIndirectRead(cmd, m_hwDrawIndirectBuffer.Handle());
-        rhi::CmdComputeWriteToIndirectRead(cmd, m_swDispatchIndirectBuffer.Handle());
-
-        // Zero-stall copy of GPU counters to per-frame-slot host-visible readback buffer
         rhi::CmdBufferBarrier(
             cmd, m_cullingCountersBuffer.Handle(),
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -641,57 +1071,7 @@ void NaniteRenderer::RecordFrame(
         m_slotHasStats[frameSlot] = true;
     }
 
-    // 5. HW Rasterize via attachment-less Dynamic Rendering + vkCmdDrawIndirect
-    {
-        SCOPED_GPU_EVENT(*m_ctx, cmd, "HWRasterize");
-        VkRenderingInfo renderInfo{ VK_STRUCTURE_TYPE_RENDERING_INFO };
-        renderInfo.renderArea = { { 0, 0 }, extent };
-        renderInfo.layerCount = 1;
-        renderInfo.colorAttachmentCount = 0;
-        renderInfo.pColorAttachments = nullptr;
-
-        vkCmdBeginRendering(cmd, &renderInfo);
-
-        VkViewport viewport{};
-        viewport.x = 0.0f;
-        viewport.y = 0.0f;
-        viewport.width = static_cast<float>(extent.width);
-        viewport.height = static_cast<float>(extent.height);
-        viewport.minDepth = 0.0f;
-        viewport.maxDepth = 1.0f;
-        vkCmdSetViewport(cmd, 0, 1, &viewport);
-
-        VkRect2D scissor{ { 0, 0 }, extent };
-        vkCmdSetScissor(cmd, 0, 1, &scissor);
-
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_hwRasterPipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_hwRasterPipelineLayout, 0, 1, &m_hwRasterSets[frameSlot], 0, nullptr);
-        vkCmdDrawIndirect(cmd, m_hwDrawIndirectBuffer.Handle(), 0, 1, sizeof(DrawIndirectCommand));
-
-        vkCmdEndRendering(cmd);
-
-        rhi::CmdBufferBarrier(
-            cmd, m_visBuffer64.Handle(),
-            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-    }
-
-    // 6. SW Rasterize via Compute Shader + vkCmdDispatchIndirect (128 threads / cluster)
-    {
-        SCOPED_GPU_EVENT(*m_ctx, cmd, "SWRasterize");
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_swRasterPipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_swRasterPipelineLayout, 0, 1, &m_swRasterSets[frameSlot], 0, nullptr);
-        vkCmdPushConstants(cmd, m_swRasterPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CullingPushConstants), &push);
-        vkCmdDispatchIndirect(cmd, m_swDispatchIndirectBuffer.Handle(), 0);
-
-        rhi::CmdBufferBarrier(
-            cmd, m_visBuffer64.Handle(),
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-    }
-
-    // 7. VisBuffer Resolve -> OutputStorageImage
+    // 8. VisBuffer Resolve -> OutputStorageImage (previewing CurrHZB when not frozen, PrevHZB when frozen)
     {
         SCOPED_GPU_EVENT(*m_ctx, cmd, "VisBufferResolve");
         rhi::CmdImageBarrier(
@@ -700,9 +1080,20 @@ void NaniteRenderer::RecordFrame(
             VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
+        const uint32_t previewHzbIdx = config.isCullingFrozen ? prevHzbIdx : currHzbIdx;
+        ResolvePushConstants resolvePush{};
+        resolvePush.hzbPreviewMip = std::clamp(config.hzbPreviewMip, -1, static_cast<int32_t>(m_hzbMipCount) - 1);
+
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_resolvePipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_resolvePipelineLayout, 0, 1, &m_resolveSets[frameSlot], 0, nullptr);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_resolvePipelineLayout, 0, 1, &m_resolveSets[frameSlot][previewHzbIdx], 0, nullptr);
+        vkCmdPushConstants(cmd, m_resolvePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ResolvePushConstants), &resolvePush);
         vkCmdDispatch(cmd, groupX, groupY, 1);
+    }
+
+    // Advance HZB history ping-pong (frozen camera preserves previous frame's HZB)
+    if (!config.isCullingFrozen) {
+        m_hzbHistoryIndex ^= 1u;
+        m_hzbHistoryValid = true;
     }
 }
 

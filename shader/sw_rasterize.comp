@@ -14,6 +14,8 @@ layout(push_constant) uniform PushConstants
     uint flags;
     uint maxNodes;
     uint maxClusters;
+    uint hzbMaxMip;
+    uint pad0;
 } uPush;
 
 layout(set = 0, binding = 0, std140) uniform RenderViewUBO
@@ -40,6 +42,13 @@ layout(set = 0, binding = 4, std430) buffer VisBuffer64SSBO
 {
     uint64_t data[];
 } uVisBuffer64;
+
+layout(set = 0, binding = 5, std430) readonly buffer MainSWDispatchArgsSSBO
+{
+    uint groupX;
+    uint groupY;
+    uint groupZ;
+} uMainSWDispatchArgs;
 
 // Shared screen-space vertex cache: xy = pixel coords, z = Reversed-Z ndc.z, w = clip.w
 shared vec4 sScreenPos[256];
@@ -78,7 +87,9 @@ bool IsTopLeftEdge(vec2 a, vec2 b)
 
 void main()
 {
-    uint visClusterIdx = uPush.maxClusters - 1u - gl_WorkGroupID.x;
+    bool isPostPass = (uPush.flags & CULL_FLAG_POST_PASS) != 0u;
+    uint swBaseOffset = isPostPass ? uMainSWDispatchArgs.groupX : 0u;
+    uint visClusterIdx = uPush.maxClusters - 1u - (swBaseOffset + gl_WorkGroupID.x);
     VisibleCluster vc = uVisibleClusters.clusters[visClusterIdx];
     ClusterInfo cluster = GetClusterInfo(vc.pageIndex, vc.clusterIndexInPage);
 

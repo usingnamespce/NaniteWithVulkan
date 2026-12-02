@@ -25,13 +25,21 @@ struct FrameStats {
     uint32_t visibleClustersSW = 0;
     uint32_t frustumCulledNodes = 0;
     uint32_t lodCulledNodes = 0;
+    uint32_t mainOccludedInstances = 0;
+    uint32_t mainOccludedNodes = 0;
+    uint32_t mainOccludedClusters = 0;
+    uint32_t postVisibleClustersHW = 0;
+    uint32_t postVisibleClustersSW = 0;
+    uint32_t hzbMipCount = 1;
 };
 
 struct SceneControls {
     int gridDim = 5;
     bool enableFrustumCulling = true;
     bool enableLodCulling = true;
+    bool enableHzbOcclusion = true;
     bool forceAllHW = false;
+    int hzbPreviewMip = -1;
     bool dirty = false;
 };
 
