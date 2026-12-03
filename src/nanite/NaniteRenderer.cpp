@@ -29,17 +29,18 @@ void NaniteRenderer::Init(
     m_renderViewUbos = &renderViewUbos;
     m_cullingViewUbos = &cullingViewUbos;
 
-    std::string prefix = loadOptions.meshPrefix;
-    // Strip optional .bvh / .nanitemesh suffix if user passed a full file path
-    if (prefix.size() > 4 && prefix.compare(prefix.size() - 4, 4, ".bvh") == 0) {
-        prefix.erase(prefix.size() - 4);
-    } else if (prefix.size() > 11 && prefix.compare(prefix.size() - 11, 11, ".nanitemesh") == 0) {
-        prefix.erase(prefix.size() - 11);
+    std::string meshPath = loadOptions.meshPath;
+    constexpr std::string_view kExt = ".nanitemesh";
+    if (meshPath.size() < kExt.size() ||
+        meshPath.compare(meshPath.size() - kExt.size(), kExt.size(), kExt) != 0) {
+        meshPath += kExt;
     }
-    const size_t slashPos = prefix.find_last_of("/\\");
-    m_meshName = (slashPos == std::string::npos) ? prefix : prefix.substr(slashPos + 1);
 
-    m_asset.LoadFromFiles(prefix + ".bvh", prefix + ".nanitemesh");
+    const size_t slashPos = meshPath.find_last_of("/\\");
+    const std::string fileName = (slashPos == std::string::npos) ? meshPath : meshPath.substr(slashPos + 1);
+    m_meshName = fileName.substr(0, fileName.size() - kExt.size());
+
+    m_asset.LoadFromFile(meshPath);
     m_asset.UploadToGpu(ctx);
 
     m_isCcwOutward = (loadOptions.ccwOverride >= 0) ? (loadOptions.ccwOverride != 0) : m_asset.IsCcwOutward();

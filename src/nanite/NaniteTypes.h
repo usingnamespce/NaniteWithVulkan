@@ -96,8 +96,35 @@ struct ClusterRef {
     uint32_t mipLevel = 0;
 };
 
+struct NaniteFileHeader {
+    uint32_t magic = 0;             // 0x4D4E414E ("NANM")
+    uint32_t version = 0;           // 1
+    uint32_t flags = 0;             // bit 0: 1 = CCW outward, 0 = CW outward
+    uint32_t maxBvhDepth = 0;
+
+    uint32_t bvhOffset = 0;         // 80
+    uint32_t bvhSizeBytes = 0;      // nodeCount * 208
+    uint32_t pageDataOffset = 0;    // 80 + bvhSizeBytes
+    uint32_t pageDataSizeBytes = 0;
+
+    uint32_t nodeCount = 0;
+    uint32_t pageCount = 0;
+    uint32_t clusterCount = 0;
+    uint32_t reserved0 = 0;
+
+    float boundsMin[3]{};
+    uint32_t reserved1 = 0;
+    float boundsMax[3]{};
+    uint32_t reserved2 = 0;
+};
+static_assert(sizeof(NaniteFileHeader) == 80, "NaniteFileHeader must be 80 bytes");
+
+constexpr uint32_t kNaniteFileMagic = 0x4D4E414Eu;
+constexpr uint32_t kNaniteFileVersion = 1u;
+constexpr uint32_t kNaniteFlagCcwOutward = 1u << 0;
+
 struct MeshLoadOptions {
-    std::string meshPrefix = "resource/bun";
+    std::string meshPath = "resource/bun.nanitemesh";
     int initialGridDim = 5;
     int flipXOverride = -1; // -1 = auto, 0 = false, 1 = true
     int ccwOverride = -1;   // -1 = auto, 0 = CW, 1 = CCW

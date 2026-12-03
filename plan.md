@@ -75,7 +75,7 @@ flowchart TD
 ### ✅ Phase 1：多实例场景、Reversed-Z 与标准 `VisBuffer64` 闭环（已完成）
 
 - **资产加载与场景数据 (`src/nanite/`)**：
-  - `NaniteAsset` 加载由 `BuildNaniteMesh` 离线构建生成的 `.bvh` 与 `.nanitemesh` 文件对，自动提取局部包围盒、动态计算 BVH 最大深度与网格绕序（CW/CCW），并通过 Staging Buffer 上传至 `DEVICE_LOCAL` SSBO（`HierarchyBuffer`、`ClusterPageData`）。
+  - `NaniteAsset` 加载由 `BuildNaniteMesh` 导出的单文件 `.nanitemesh`（v1）容器，直接从 80 字节文件头 $O(1)$ 读取包围盒、BVH 最大深度与网格绕序（CW/CCW），并将 BVH 与 ClusterPageData 两段切片上传至 `DEVICE_LOCAL` SSBO（`HierarchyBuffer`、`ClusterPageData`）。
   - 引入 `InstanceSceneData` SSBO，支持多实例网格阵列（1×1 / 3×3 / 5×5 / 7×7 / 10×10 可实时切换），自动按最大边长归一化缩放、居中落地并适配绕序。
 - **VisBuffer64 写入与基础解析**：
   - `visbuffer_clear.comp` 按动态分辨率清零 `VisBuffer64`。
@@ -133,7 +133,7 @@ flowchart TD
 ### 🔭 Phase 6（可选进阶方向）
 
 1. **Persistent Threads 单 Pass BVH 遍历**：将 Multi-Pass Indirect Dispatch BVH 升级为单 Dispatch 持久线程工作窃取队列，消除层间 Barrier 开销。
-2. **自研离线 Nanite 资产构建管线**：结合 `meshoptimizer`、`METIS`（Cluster DAG 分组）与 QEM 简化，支持将任意 `.obj` / `.gltf`（含法线、UV、材质 ID）编译为 `.bvh` + `.nanitemesh`。
+2. **扩展离线 Nanite 资产属性**：在配套构建器 [BuildNaniteMesh](https://github.com/usingnamespce/BuildNaniteMesh) 的单文件 `.nanitemesh` 容器基础上升级版本，支持法线、UV、切线与材质 ID。
 3. **Tile-based 延迟材质着色（Material Classification）**：仿照 UE5 `EmitMaterialDepth` + Material Tile 分类与 Indirect Dispatch 多材质着色。
 4. **虚拟几何体流式加载（Page Streaming）**：引入按需反馈缓冲，支持超大规模场景下的显存流式换页。
 5. **Mesh Shader 硬件光栅化**：利用 `VK_EXT_mesh_shader` 进一步加速硬件光栅化路径。

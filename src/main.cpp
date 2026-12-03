@@ -11,8 +11,8 @@ namespace {
 void PrintUsage() {
     std::cout
         << "Usage: NaniteWithVulkan [options]\n"
-        << "  --mesh <prefix>   Path prefix to <prefix>.bvh and <prefix>.nanitemesh\n"
-        << "                    (default: resource/bun; e.g. resource/bun, resource/dragon)\n"
+        << "  --mesh <path>     Path to single-file .nanitemesh asset (.nanitemesh suffix optional)\n"
+        << "                    (default: resource/bun.nanitemesh; e.g. resource/dragon.nanitemesh)\n"
         << "  --grid <N>        Initial instance grid dimension N x N (default: 5)\n"
         << "  --flip-x          Force 180-deg X-axis flip (default: auto-detect)\n"
         << "  --no-flip-x       Disable X-axis flip (default: auto-detect)\n"
@@ -32,7 +32,7 @@ int main(int argc, char** argv) {
             PrintUsage();
             return 0;
         } else if (arg == "--mesh" && i + 1 < argc) {
-            options.meshOptions.meshPrefix = argv[++i];
+            options.meshOptions.meshPath = argv[++i];
         } else if (arg == "--grid" && i + 1 < argc) {
             options.meshOptions.initialGridDim = std::max(1, std::atoi(argv[++i]));
         } else if (arg == "--flip-x") {
