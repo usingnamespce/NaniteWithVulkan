@@ -23,6 +23,10 @@ Release/
 shader/spv/
 *.spv
 
+# Preprocessed Nanite mesh assets (generate via BuildNaniteMesh)
+resource/*.bvh
+resource/*.nanitemesh
+
 # Runtime / Editor artifacts
 imgui.ini
 *.rdc

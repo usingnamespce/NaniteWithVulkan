@@ -7,11 +7,11 @@
 ## 路线与当前进度
 
 - [x] **Phase 0**：Vulkan 1.3 模块化轻量框架搭建（CMake + VS2022、GLFW、GLM、ImGui Dynamic Rendering、Shader 自动编译、`ViewState` Reversed-Z 与冻结剔除相机、Compute -> Blit -> ImGui 端到端闭环）
-- [x] **Phase 1**：多实例场景数据（`InstanceSceneData`）、`mitsuba.bvh` / `mitsuba.nanitemesh` 加载、零附件 Dynamic Rendering `HWRasterize`（`vkCmdDrawIndirect`）与标准 Reversed-Z `VisBuffer64` 解析闭环（支持 Clusters / Triangles / Instances / LOD / Depth 视图）
+- [x] **Phase 1**：多实例场景数据（`InstanceSceneData`）、`.bvh` / `.nanitemesh` 通用加载（自动归一化缩放与 CW/CCW 绕序识别）、零附件 Dynamic Rendering `HWRasterize`（`vkCmdDrawIndirect`）与标准 Reversed-Z `VisBuffer64` 解析闭环
 - [x] **Phase 2**：GPU 并行 Instance / BVH / Cluster 剔除（乒乓队列 + `vkCmdDispatchIndirect` 动态深度遍历、内部与叶节点统一视锥剔除与无缝 LOD 判定、双 UBO 冻结剔除相机、零停顿 GPU 统计回读）
-- [x] **Phase 3**：HW / SW 混合光栅化管线（双端 `VisibleClusters` 缓冲、128 线程 Compute Software Rasterizer、256 顶点 Shared Memory 缓存、CW 背面/视口/亚像素剔除、Top-Left 填充规则、`HWR vs SWR` 视图与 `Force All HW` 对比开关）
+- [x] **Phase 3**：HW / SW 混合光栅化管线（双端 `VisibleClusters` 缓冲、128 线程 Compute Software Rasterizer、256 顶点 Shared Memory 缓存、背面/视口/亚像素剔除、Top-Left 填充规则、`HWR vs SWR` 视图与 `Force All HW` 对比开关）
 - [x] **Phase 4**：Two-Pass HZB 遮挡剔除（非 2 的幂保守 Reversed-Z 最小深度金字塔、`PrevHZB` / `CurrHZB` 乒乓历史对、Main Pass 遮挡入队 + Post Pass 无覆盖追加补画、冻结相机 HZB 保护与逐级 Mip 预览）
-- [ ] **Phase 5**：基于 `VisBuffer64` 的延迟解析着色与 8 种 Nanite Debug 可视化视图
+- [ ] **Phase 5**：基于 `VisBuffer64` 的延迟解析着色与全套 Debug 可视化视图（暂停开发）
 
 ## 目录结构
 
@@ -19,7 +19,7 @@
 NaniteWithVulkan/
 ├── CMakeLists.txt          # CMake 工程与离线 GLSL -> SPIR-V 自动编译
 ├── plan.md                 # 分阶段开发计划
-├── resource/               # 验证用 Nanite 资产 (mitsuba.bvh / mitsuba.nanitemesh)
+├── resource/               # 存放由 BuildNaniteMesh 导出的 .bvh / .nanitemesh 资产（不随仓库提交）
 ├── shader/                 # GLSL 着色器源码（编译产物输出至 shader/spv/）
 ├── third_party/imgui/      # Dear ImGui (GLFW + Vulkan Dynamic Rendering 后端)
 └── src/
@@ -48,11 +48,16 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 # 2. 编译（自动编译 shader/ 下的着色器并生成可执行文件）
 cmake --build build --config Debug --parallel
 
-# 3. 运行（或在 VS2022 中打开 build/NaniteWithVulkan.sln 直接按 F5）
-.\build\Debug\NaniteWithVulkan.exe
+# 3. 准备 Nanite 资产（使用配套离线构建器 BuildNaniteMesh 将三角化 OBJ 导出至 resource/）
+# 配套构建器仓库：https://github.com/usingnamespce/BuildNaniteMesh.git
+# 示例输出：resource/bun.bvh + resource/bun.nanitemesh
+
+# 4. 运行（或在 VS2022 中打开 build/NaniteWithVulkan.sln 按 F5）
+.\build\Debug\NaniteWithVulkan.exe --mesh resource/bun
+.\build\Debug\NaniteWithVulkan.exe --mesh resource/dragon --grid 1
 
 # 可选：运行指定帧数后自动退出（用于验证层冒烟测试）
-.\build\Debug\NaniteWithVulkan.exe --frames 30
+.\build\Debug\NaniteWithVulkan.exe --mesh resource/bun --frames 30
 ```
 
 ## 交互快捷键

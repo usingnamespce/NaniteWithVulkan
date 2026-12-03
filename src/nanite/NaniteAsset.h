@@ -24,9 +24,13 @@ public:
     const std::vector<uint32_t>& AvailableMipLevels() const { return m_availableMipLevels; }
     const std::vector<ClusterRef>& ClustersForMip(uint32_t mipLevel) const;
 
+    glm::vec3 LocalBoundsMin() const { return m_localBoundsMin; }
+    glm::vec3 LocalBoundsMax() const { return m_localBoundsMax; }
     glm::vec3 LocalBoundsCenter() const { return m_localBoundsCenter; }
     glm::vec3 LocalBoundsExtent() const { return m_localBoundsExtent; }
     float LocalBoundsRadius() const { return m_localBoundsRadius; }
+    bool IsCcwOutward() const { return m_isCcwOutward; }
+    bool NeedsFlipX() const { return m_needsFlipX; }
     uint32_t NumNodes() const { return m_numNodes; }
     uint32_t MaxBvhDepth() const { return m_maxBvhDepth; }
     uint32_t TotalClusters() const { return m_totalClusters; }
@@ -34,6 +38,7 @@ public:
 
 private:
     void ParseBvhMetadata();
+    void DetectWindingOrder();
     uint32_t ComputeBvhDepth(uint32_t nodeIdx, uint32_t depth) const;
 
     std::vector<uint8_t> m_bvhBytes;
@@ -47,9 +52,13 @@ private:
     uint32_t m_pageCount = 0;
     uint32_t m_totalClusters = 0;
 
+    glm::vec3 m_localBoundsMin{ -1.0f };
+    glm::vec3 m_localBoundsMax{ 1.0f };
     glm::vec3 m_localBoundsCenter{ 0.0f };
     glm::vec3 m_localBoundsExtent{ 1.0f };
     float m_localBoundsRadius = 1.0f;
+    bool m_isCcwOutward = false;
+    bool m_needsFlipX = false;
 
     std::vector<uint32_t> m_availableMipLevels;
     std::map<uint32_t, std::vector<ClusterRef>> m_clustersByMip;

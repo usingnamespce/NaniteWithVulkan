@@ -23,13 +23,27 @@ void NaniteRenderer::Init(
     const std::array<rhi::GpuBuffer, rhi::SwapChain::kMaxFramesInFlight>& renderViewUbos,
     const std::array<rhi::GpuBuffer, rhi::SwapChain::kMaxFramesInFlight>& cullingViewUbos,
     uint32_t width,
-    uint32_t height) {
+    uint32_t height,
+    const MeshLoadOptions& loadOptions) {
     m_ctx = &ctx;
     m_renderViewUbos = &renderViewUbos;
     m_cullingViewUbos = &cullingViewUbos;
 
-    m_asset.LoadFromFiles("resource/mitsuba.bvh", "resource/mitsuba.nanitemesh");
+    std::string prefix = loadOptions.meshPrefix;
+    // Strip optional .bvh / .nanitemesh suffix if user passed a full file path
+    if (prefix.size() > 4 && prefix.compare(prefix.size() - 4, 4, ".bvh") == 0) {
+        prefix.erase(prefix.size() - 4);
+    } else if (prefix.size() > 11 && prefix.compare(prefix.size() - 11, 11, ".nanitemesh") == 0) {
+        prefix.erase(prefix.size() - 11);
+    }
+    const size_t slashPos = prefix.find_last_of("/\\");
+    m_meshName = (slashPos == std::string::npos) ? prefix : prefix.substr(slashPos + 1);
+
+    m_asset.LoadFromFiles(prefix + ".bvh", prefix + ".nanitemesh");
     m_asset.UploadToGpu(ctx);
+
+    m_isCcwOutward = (loadOptions.ccwOverride >= 0) ? (loadOptions.ccwOverride != 0) : m_asset.IsCcwOutward();
+    m_flipX = (loadOptions.flipXOverride >= 0) ? (loadOptions.flipXOverride != 0) : m_asset.NeedsFlipX();
 
     m_hzbSampler = rhi::GpuImage::CreateSampler(
         ctx, VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_MIPMAP_MODE_NEAREST);
@@ -37,7 +51,7 @@ void NaniteRenderer::Init(
     CreateGpuDrivenBuffers();
     CreatePipelines();
     CreateResolutionResources(width, height);
-    RebuildScene(5);
+    RebuildScene(loadOptions.initialGridDim);
 }
 
 void NaniteRenderer::Shutdown() {
@@ -408,7 +422,7 @@ void NaniteRenderer::CreatePipelines() {
     hwDesc.colorAttachmentFormats = {};
     hwDesc.depthAttachmentFormat = VK_FORMAT_UNDEFINED;
     hwDesc.cullMode = VK_CULL_MODE_BACK_BIT;
-    hwDesc.frontFace = VK_FRONT_FACE_CLOCKWISE;
+    hwDesc.frontFace = m_isCcwOutward ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     hwDesc.depthTestEnable = false;
     hwDesc.depthWriteEnable = false;
     m_hwRasterPipeline = rhi::CreateGraphicsPipeline(device, hwDesc);
@@ -490,8 +504,29 @@ void NaniteRenderer::RebuildScene(int gridDim) {
     instances.reserve(static_cast<size_t>(gridDim) * gridDim);
 
     constexpr float kSpacing = 310.0f;
+    constexpr float kTargetSize = 240.0f;
     const float halfSpan = 0.5f * static_cast<float>(gridDim - 1) * kSpacing;
-    const glm::mat4 baseFlip = glm::rotate(glm::mat4(1.0f), glm::radians(180.0f), glm::vec3(1.0f, 0.0f, 0.0f));
+
+    const glm::vec3 minB = m_asset.LocalBoundsMin();
+    const glm::vec3 maxB = m_asset.LocalBoundsMax();
+    const glm::vec3 dims = maxB - minB;
+    const float maxDim = std::max({ dims.x, dims.y, dims.z });
+    m_normalizeScale = (maxDim > 1e-6f) ? (kTargetSize / maxDim) : 1.0f;
+
+    const glm::mat4 baseFlip = m_flipX
+        ? glm::rotate(glm::mat4(1.0f), glm::radians(180.0f), glm::vec3(1.0f, 0.0f, 0.0f))
+        : glm::mat4(1.0f);
+
+    // Center XZ at 0 and place the bottom of the oriented mesh cleanly on Y = 0
+    const glm::vec3 centerAfterFlip = m_flipX
+        ? glm::vec3(m_asset.LocalBoundsCenter().x, -m_asset.LocalBoundsCenter().y, -m_asset.LocalBoundsCenter().z)
+        : m_asset.LocalBoundsCenter();
+    const float minYAfterFlip = m_flipX ? -maxB.y : minB.y;
+    const glm::mat4 normalizeLocal =
+        glm::scale(glm::mat4(1.0f), glm::vec3(m_normalizeScale)) *
+        glm::translate(glm::mat4(1.0f), glm::vec3(-centerAfterFlip.x, -minYAfterFlip, -centerAfterFlip.z)) *
+        baseFlip;
+
     const uint32_t rootNodeIndex = 0u;
     float rootAsFloat = 0.0f;
     std::memcpy(&rootAsFloat, &rootNodeIndex, sizeof(uint32_t));
@@ -505,7 +540,7 @@ void NaniteRenderer::RebuildScene(int gridDim) {
             glm::mat4 model(1.0f);
             model = glm::translate(model, glm::vec3(x, 0.0f, z));
             model = glm::rotate(model, glm::radians(yawDeg), glm::vec3(0.0f, 1.0f, 0.0f));
-            model = model * baseFlip;
+            model = model * normalizeLocal;
 
             InstanceSceneData inst{};
             inst.modelMatrix = model;
@@ -530,9 +565,10 @@ void NaniteRenderer::RebuildScene(int gridDim) {
 
     UpdateDescriptors();
 
-    std::cout << "[NaniteRenderer] Scene rebuilt: " << gridDim << "x" << gridDim
+    std::cout << "[NaniteRenderer] Scene rebuilt (" << m_meshName << "): " << gridDim << "x" << gridDim
               << " instances (" << m_stats.totalInstances << "), maxBvhDepth=" << m_asset.MaxBvhDepth()
-              << ", hzbMips=" << m_hzbMipCount << "\n";
+              << ", hzbMips=" << m_hzbMipCount << ", scale=" << m_normalizeScale
+              << ", winding=" << (m_isCcwOutward ? "CCW" : "CW") << "\n";
 }
 
 void NaniteRenderer::UpdateDescriptors() {
@@ -789,7 +825,8 @@ void NaniteRenderer::RecordFrame(
     mainPush.flags = (config.enableFrustumCulling ? 1u : 0u) |
                      (config.enableLodCulling ? 2u : 0u) |
                      (config.forceAllHW ? 4u : 0u) |
-                     (useHzbMain ? 8u : 0u);
+                     (useHzbMain ? 8u : 0u) |
+                     (m_isCcwOutward ? 32u : 0u);
     mainPush.maxNodes = kMaxQueuedNodes;
     mainPush.maxClusters = kMaxCandidateClusters;
     mainPush.hzbMaxMip = (m_hzbMipCount > 0) ? (m_hzbMipCount - 1u) : 0u;

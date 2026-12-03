@@ -8,7 +8,7 @@
 #include <iostream>
 #include <stdexcept>
 
-App::App() {
+App::App(const AppOptions& options) {
     m_camera.MovementSpeed = 400.0f;
     InitWindow();
     m_ctx.Init(m_window);
@@ -27,8 +27,12 @@ App::App() {
 
     m_naniteRenderer.Init(
         m_ctx, m_renderViewUbos, m_cullingViewUbos,
-        m_swapChain.Extent().width, m_swapChain.Extent().height);
-    m_sceneControls.gridDim = 5;
+        m_swapChain.Extent().width, m_swapChain.Extent().height,
+        options.meshOptions);
+    m_sceneControls.gridDim = options.meshOptions.initialGridDim;
+
+    const std::string title = "NaniteWithVulkan - " + m_naniteRenderer.MeshName();
+    glfwSetWindowTitle(m_window, title.c_str());
 
     SetUIMode(m_uiMode);
 }
@@ -171,6 +175,11 @@ void App::RenderFrame(float deltaTime) {
     stats.width = extent.width;
     stats.height = extent.height;
     stats.uiMode = m_uiMode;
+    stats.meshName = m_naniteRenderer.MeshName();
+    stats.isCcwOutward = m_naniteRenderer.IsCcwOutward();
+    stats.normalizeScale = m_naniteRenderer.NormalizeScale();
+    stats.assetNodes = m_naniteRenderer.AssetNodeCount();
+    stats.assetClusters = m_naniteRenderer.AssetClusterCount();
     stats.totalInstances = rStats.totalInstances;
     stats.visibleInstances = rStats.visibleInstances;
     stats.visitedNodes = rStats.visitedNodes;

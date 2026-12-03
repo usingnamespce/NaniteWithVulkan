@@ -12,9 +12,14 @@
 #include <array>
 #include <cstdint>
 
+struct AppOptions {
+    nanite::MeshLoadOptions meshOptions;
+    uint32_t maxFrames = 0;
+};
+
 class App {
 public:
-    App();
+    explicit App(const AppOptions& options = {});
     ~App();
 
     App(const App&) = delete;
@@ -47,7 +52,7 @@ private:
     std::array<rhi::GpuBuffer, rhi::SwapChain::kMaxFramesInFlight> m_cullingViewUbos;
     nanite::NaniteRenderer m_naniteRenderer;
 
-    // Overview vantage point looking down at the 5x5 Mitsuba grid
+    // Overview vantage point looking down at the 5x5 instance grid
     Camera m_camera{ glm::vec3(-950.0f, 620.0f, -950.0f), glm::vec3(0.0f, 1.0f, 0.0f), 45.0f, -26.0f };
     ViewState m_viewState;
     ui::SceneControls m_sceneControls;

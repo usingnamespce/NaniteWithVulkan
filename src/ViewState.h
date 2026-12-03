@@ -47,7 +47,7 @@ public:
 
     float zNear = 1.0f;
     float zFar = 20000.0f;
-    float lodErrorThresholdPixels = 1.0f;
+    float lodErrorThresholdPixels = 10.0f;
     float hwRasterEdgePixels = 32.0f;
     DebugViewMode debugViewMode = DebugViewMode::Clusters;
 

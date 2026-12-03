@@ -11,6 +11,7 @@
 #define CULL_FLAG_FORCE_HW  4u
 #define CULL_FLAG_HZB       8u
 #define CULL_FLAG_POST_PASS 16u
+#define CULL_FLAG_CCW       32u
 
 #define CLUSTER_FLAG_SW     1u
 

@@ -40,8 +40,8 @@ struct CullingConfig {
 class NaniteRenderer {
 public:
     static constexpr uint32_t kMaxQueuedNodes = 65536;
-    static constexpr uint32_t kMaxCandidateClusters = 262144;
-    static constexpr uint32_t kMaxVisibleClusters = 262144;
+    static constexpr uint32_t kMaxCandidateClusters = 524288;
+    static constexpr uint32_t kMaxVisibleClusters = 524288;
     static constexpr uint32_t kMaxHzbMips = 16;
 
     NaniteRenderer() = default;
@@ -55,7 +55,8 @@ public:
         const std::array<rhi::GpuBuffer, rhi::SwapChain::kMaxFramesInFlight>& renderViewUbos,
         const std::array<rhi::GpuBuffer, rhi::SwapChain::kMaxFramesInFlight>& cullingViewUbos,
         uint32_t width,
-        uint32_t height);
+        uint32_t height,
+        const MeshLoadOptions& loadOptions = {});
     void Shutdown();
 
     void OnResize(uint32_t width, uint32_t height);
@@ -67,6 +68,11 @@ public:
     const rhi::GpuImage& OutputImage() const { return m_outputImage; }
     const RendererStats& Stats() const { return m_stats; }
     uint32_t HzbMipCount() const { return m_hzbMipCount; }
+    const std::string& MeshName() const { return m_meshName; }
+    bool IsCcwOutward() const { return m_isCcwOutward; }
+    float NormalizeScale() const { return m_normalizeScale; }
+    uint32_t AssetNodeCount() const { return m_asset.NumNodes(); }
+    uint32_t AssetClusterCount() const { return m_asset.TotalClusters(); }
 
 private:
     void CreateGpuDrivenBuffers();
@@ -80,6 +86,10 @@ private:
     const std::array<rhi::GpuBuffer, rhi::SwapChain::kMaxFramesInFlight>* m_cullingViewUbos = nullptr;
 
     NaniteAsset m_asset;
+    std::string m_meshName = "bun";
+    bool m_isCcwOutward = true;
+    bool m_flipX = false;
+    float m_normalizeScale = 1.0f;
 
     // Scene & GPU-Driven buffers (Main + Post)
     rhi::GpuBuffer m_instanceBuffer;

@@ -7,6 +7,7 @@
 
 #include <GLFW/glfw3.h>
 #include <cstdint>
+#include <string>
 
 namespace ui {
 
@@ -16,6 +17,12 @@ struct FrameStats {
     uint32_t width = 0;
     uint32_t height = 0;
     bool uiMode = false;
+
+    std::string meshName;
+    bool isCcwOutward = false;
+    float normalizeScale = 1.0f;
+    uint32_t assetNodes = 0;
+    uint32_t assetClusters = 0;
 
     uint32_t totalInstances = 0;
     uint32_t visibleInstances = 0;

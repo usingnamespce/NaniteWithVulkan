@@ -86,6 +86,9 @@ void ImGuiLayer::DrawDebugPanel(const FrameStats& stats, Camera& camera, ViewSta
     if (ImGui::Begin("Nanite Debug Panel")) {
         ImGui::Text("FPS: %.1f (%.2f ms)", stats.fps, stats.frameTimeMs);
         ImGui::Text("Resolution: %u x %u (HZB Mips: %u)", stats.width, stats.height, stats.hzbMipCount);
+        ImGui::Text("Mesh: %s (%s, scale=%.2fx, %u nodes / %u clusters)",
+                    stats.meshName.c_str(), stats.isCcwOutward ? "CCW" : "CW",
+                    stats.normalizeScale, stats.assetNodes, stats.assetClusters);
         ImGui::Text("Input Mode: %s [Tab]", stats.uiMode ? "UI (Cursor Free)" : "Camera (Cursor Locked)");
 
         ImGui::SeparatorText("Camera");
@@ -130,7 +133,7 @@ void ImGuiLayer::DrawDebugPanel(const FrameStats& stats, Camera& camera, ViewSta
                 : ("HZB Mip " + std::to_string(sceneControls.hzbPreviewMip));
             ImGui::SliderInt("HZB Preview Mip", &sceneControls.hzbPreviewMip, -1, maxMip, mipLabel.c_str());
         }
-        ImGui::SliderFloat("LOD Error (px)", &viewState.lodErrorThresholdPixels, 0.25f, 8.0f, "%.2f");
+        ImGui::SliderFloat("LOD Error (px)", &viewState.lodErrorThresholdPixels, 0.25f, 32.0f, "%.2f");
         ImGui::SliderFloat("HW Edge Thresh (px)", &viewState.hwRasterEdgePixels, 4.0f, 128.0f, "%.1f");
 
         ImGui::SeparatorText("GPU Culling Stats (Live)");

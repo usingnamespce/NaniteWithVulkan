@@ -152,6 +152,14 @@ void main()
         return;
     }
 
+    // For CCW-outward meshes (e.g. OBJ inputs), swap p1/p2 so CW det > 0 & Top-Left rules stay identical
+    if ((uPush.flags & CULL_FLAG_CCW) != 0u)
+    {
+        vec4 tmp = p1;
+        p1 = p2;
+        p2 = tmp;
+    }
+
     // CW backface & degenerate triangle culling (matches VK_FRONT_FACE_CLOCKWISE + BACK cull)
     float det = EdgeFunction(p0.xy, p1.xy, p2.xy);
     if (det <= 0.0)

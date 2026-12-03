@@ -2,6 +2,7 @@
 
 #include <glm/glm.hpp>
 #include <cstdint>
+#include <string>
 
 namespace nanite {
 
@@ -93,6 +94,13 @@ struct ClusterRef {
     uint32_t pageIndex = 0;
     uint32_t clusterIndexInPage = 0;
     uint32_t mipLevel = 0;
+};
+
+struct MeshLoadOptions {
+    std::string meshPrefix = "resource/bun";
+    int initialGridDim = 5;
+    int flipXOverride = -1; // -1 = auto, 0 = false, 1 = true
+    int ccwOverride = -1;   // -1 = auto, 0 = CW, 1 = CCW
 };
 
 } // namespace nanite
