@@ -2,7 +2,8 @@
 
 基于 **Vulkan 1.3** 从 0 到 1 复现 UE5 风格 **Nanite** GPU-Driven 虚拟几何体渲染管线的实践项目。
 
-完整分阶段开发路线与技术设计详见 [plan.md](./plan.md)。
+- 完整分阶段开发路线与技术设计详见 [plan.md](./plan.md)。
+- 配套离线资产构建器（将三角化 OBJ 编译为本项目所需的 `.bvh` / `.nanitemesh`）：[usingnamespce/BuildNaniteMesh](https://github.com/usingnamespce/BuildNaniteMesh)。
 
 ## 路线与当前进度
 
@@ -49,7 +50,7 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Debug --parallel
 
 # 3. 准备 Nanite 资产（使用配套离线构建器 BuildNaniteMesh 将三角化 OBJ 导出至 resource/）
-# 配套构建器仓库：https://github.com/usingnamespce/BuildNaniteMesh.git
+# 配套构建器仓库：https://github.com/usingnamespce/BuildNaniteMesh
 # 示例输出：resource/bun.bvh + resource/bun.nanitemesh
 
 # 4. 运行（或在 VS2022 中打开 build/NaniteWithVulkan.sln 按 F5）
